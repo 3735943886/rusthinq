@@ -19,6 +19,7 @@ chrono = "0.4"
 # vendored: builds OpenSSL from source instead of linking the build host's libssl, as 0.1
 # did. Needed for musl release targets and keeps the static build independent of the host.
 openssl = { version = "0.10", features = ["vendored"] }
+openssl-sys = "0.9"
 tokio-openssl = "0.6"
 
 toml = "1.1"
