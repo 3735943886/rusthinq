@@ -1157,3 +1157,77 @@ async fn unidentified_connections_are_reported_as_diagnostics() {
     );
     let _ = task.await;
 }
+async fn answered<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, cmd: &str) -> Value {
+    publish(
+        stream,
+        "clip/provisioning/devices/d",
+        &json!({"did":"d","cmd":cmd,"kind":"model","data":{}}),
+    )
+    .await;
+    let mqtt::Packet::Publish { topic, payload, .. } =
+        mqtt::decode(&wire(stream).await, 2_000_000).unwrap()
+    else {
+        panic!("publish")
+    };
+    assert_eq!(topic, "lime/devices/d");
+    serde_json::from_slice(&payload).unwrap()
+}
+#[tokio::test(start_paused = true)]
+async fn answered_pre_deploy_is_followed_by_new_provisioning_unless_a_deploy_comes_first() {
+    let broker = Broker::new(Config::default(), Arc::new(FixedClock)).unwrap();
+    let (server, mut peer) = tokio::io::duplex(8192);
+    let runtime = broker.clone();
+    let task = tokio::spawn(async move {
+        runtime.run(server).await.unwrap();
+    });
+    setup(&mut peer, "d", 60).await;
+    assert_eq!(
+        answered(&mut peer, "preDeploy").await["cmd"],
+        "completeProvisioning"
+    );
+    let start = tokio::time::Instant::now();
+    // Not gated on completeProvisioning_ack: some firmware never sends one.
+    let follow_up = answered_wire(&mut peer).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(4));
+    assert_eq!(
+        follow_up,
+        json!({"did":"d","mid":0,"cmd":"newProvisioning","type":0,"data":null})
+    );
+    // The appliance answers with deploy, which is provisioned and not followed up again.
+    let response = answered(&mut peer, "deploy").await;
+    assert_eq!(response["data"]["provisioningType"], "deploy");
+    // A deploy within the delay also cancels a pending follow-up.
+    answered(&mut peer, "preDeploy").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    answered(&mut peer, "deploy").await;
+    assert!(
+        timeout(Duration::from_secs(10), peer.read_u8())
+            .await
+            .is_err()
+    );
+    broker.stop();
+    task.await.unwrap();
+}
+async fn answered_wire<S: AsyncRead + Unpin>(stream: &mut S) -> Value {
+    // Longer than wire()'s bound: the follow-up is due 4 s after the answer.
+    let first = timeout(Duration::from_secs(10), stream.read_u8())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut bytes = vec![first];
+    let total = loop {
+        if let Some(total) = mqtt::length(&bytes, 2_000_000).unwrap() {
+            break total;
+        }
+        bytes.push(stream.read_u8().await.unwrap());
+    };
+    let header = bytes.len();
+    bytes.resize(total, 0);
+    stream.read_exact(&mut bytes[header..]).await.unwrap();
+    let mqtt::Packet::Publish { topic, payload, .. } = mqtt::decode(&bytes, 2_000_000).unwrap()
+    else {
+        panic!("publish")
+    };
+    assert_eq!(topic, "lime/devices/d");
+    serde_json::from_slice(&payload).unwrap()
+}
