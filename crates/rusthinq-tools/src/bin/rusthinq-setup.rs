@@ -4,7 +4,7 @@ use rusthinq_tools::softap::whisen;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
-use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
+use openssl::ssl::{SslConnector, SslMethod, SslOptions, SslVerifyMode, SslVersion};
 use rusthinq_protocol::json_splitter;
 use rusthinq_protocol::mtosp;
 use std::env;
@@ -54,11 +54,29 @@ fn b64(s: &str) -> String {
 }
 
 // SoftAP TLS is device-local bootstrap trust, separate from authenticated cloud TLS.
-async fn connect_tls(host: &str, port: u16) -> Result<SslStream<TcpStream>> {
+/// Which TLS profile the SoftAP module speaks.
+#[derive(Clone, Copy)]
+enum Module {
+    Current,
+    /// ThinQ1 Wi-Fi modules: TLS 1.0 and legacy renegotiation, which OpenSSL 3 refuses by
+    /// default (anszom/rethink#16, upstream e46af4f).
+    ThinQ1,
+}
+async fn connect_tls(host: &str, port: u16, module: Module) -> Result<SslStream<TcpStream>> {
     timeout(Duration::from_secs(10), async {
         let mut builder = SslConnector::builder(SslMethod::tls_client())?;
         builder.set_verify(SslVerifyMode::NONE);
-        builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
+        match module {
+            Module::Current => builder.set_min_proto_version(Some(SslVersion::TLS1_2))?,
+            Module::ThinQ1 => {
+                builder.set_min_proto_version(Some(SslVersion::TLS1))?;
+                builder.set_cipher_list("ALL:@SECLEVEL=0")?;
+                builder.set_options(
+                    SslOptions::ALLOW_UNSAFE_LEGACY_RENEGOTIATION
+                        | SslOptions::from_bits_retain(openssl_sys::SSL_OP_LEGACY_SERVER_CONNECT),
+                );
+            }
+        }
         let tcp = TcpStream::connect((host, port)).await?;
         let ssl = builder.build().configure()?.into_ssl(host)?;
         let mut stream = SslStream::new(ssl, tcp)?;
@@ -70,7 +88,7 @@ async fn connect_tls(host: &str, port: u16) -> Result<SslStream<TcpStream>> {
 }
 
 async fn thinq1_request(host: &str, xml: &str) -> Result<String> {
-    let mut stream = connect_tls(host, 5500).await?;
+    let mut stream = connect_tls(host, 5500, Module::ThinQ1).await?;
     let frame = mtosp::format(xml)?;
     timeout(Duration::from_secs(10), stream.write_all(&frame))
         .await
@@ -227,7 +245,7 @@ async fn thinq2_setup(host: &str, ssid: &str, pass: &str) -> Result<()> {
         pass.len()
     );
     println!("Connecting to {host}:5500");
-    let mut stream = connect_tls(host, 5500).await?;
+    let mut stream = connect_tls(host, 5500, Module::Current).await?;
     println!("TLS connection established");
 
     async fn write_json(stream: &mut SslStream<TcpStream>, obj: &serde_json::Value) -> Result<()> {
@@ -483,7 +501,7 @@ async fn whisen_request(
     body: &str,
     headers: Option<&[&str]>,
 ) -> Result<String> {
-    let mut stream = connect_tls(host, whisen::WHISEN_PORT).await?;
+    let mut stream = connect_tls(host, whisen::WHISEN_PORT, Module::Current).await?;
     println!("Request: POST {path}");
     timeout(
         Duration::from_secs(10),
@@ -580,6 +598,64 @@ fn print_footer() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A TLS 1.0-only peer, as the ThinQ1 module is: reached only with the ThinQ1 profile.
+    #[tokio::test]
+    async fn thinq1_profile_reaches_a_tls10_module() {
+        use openssl::{
+            asn1::Asn1Time, hash::MessageDigest, pkey::PKey, rsa::Rsa, ssl::SslAcceptor, x509::X509,
+        };
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut cert = X509::builder().unwrap();
+        cert.set_pubkey(&key).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        cert.sign(&key, MessageDigest::sha256()).unwrap();
+        let cert = cert.build();
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+        acceptor.clear_options(
+            openssl::ssl::SslOptions::NO_TLSV1 | openssl::ssl::SslOptions::NO_TLSV1_1,
+        );
+        acceptor.set_security_level(0);
+        acceptor.set_cipher_list("DEFAULT:@SECLEVEL=0").unwrap();
+        acceptor
+            .set_min_proto_version(Some(SslVersion::TLS1))
+            .unwrap();
+        acceptor
+            .set_max_proto_version(Some(SslVersion::TLS1))
+            .unwrap();
+        acceptor.set_certificate(&cert).unwrap();
+        acceptor.set_private_key(&key).unwrap();
+        let acceptor = acceptor.build();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let ssl = openssl::ssl::Ssl::new(acceptor.context()).unwrap();
+                tokio::spawn(async move {
+                    let mut stream = SslStream::new(ssl, tcp).unwrap();
+                    if Pin::new(&mut stream).accept().await.is_ok() {
+                        let _ = stream.read_u8().await;
+                    }
+                });
+            }
+        });
+        let stream = connect_tls("127.0.0.1", port, Module::ThinQ1)
+            .await
+            .unwrap();
+        assert_eq!(stream.ssl().version_str(), "TLSv1");
+        drop(stream);
+        // Refused in the handshake, not by the 10 s connect bound.
+        let started = std::time::Instant::now();
+        assert!(
+            connect_tls("127.0.0.1", port, Module::Current)
+                .await
+                .is_err()
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn access_point_scan_refinement_preserves_credentials_and_explicit_bssid() {
