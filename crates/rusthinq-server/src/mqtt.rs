@@ -285,6 +285,12 @@ impl LocalService for Broker {
         Box::pin(async move { broker.run(stream).await })
     }
 }
+/// LG follows completeProvisioning of a preDeploy with `newProvisioning` about 4 s later.
+/// Without it a freshly set-up appliance never finishes provisioning: minutes later it
+/// sends undeploy and drops its Wi-Fi network (anszom/rethink#317). It is not gated on
+/// completeProvisioning_ack, which some firmware never sends. The appliance answers with
+/// a deploy on the same connection.
+const NEW_PROVISIONING_DELAY: Duration = Duration::from_secs(4);
 fn encode_publish(topic: &str, payload: &[u8], config: &Config) -> Result<Vec<u8>, mqtt::Error> {
     if payload.len() > config.max_payload {
         return Err(mqtt::Error::Exceeded);
@@ -447,6 +453,8 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
     let mut deadline = Instant::now() + idle;
     let mut filters: Vec<String> = Vec::new();
     let mut qos2: HashMap<u16, (u64, String, Vec<u8>)> = HashMap::new();
+    // When and to whom the follow-up to an answered preDeploy is due; see NEW_PROVISIONING_DELAY.
+    let mut new_provisioning: Option<(Instant, String)> = None;
     // Reads persist across outbound command selection; cancellation never loses partial packets.
     let (mut reader, mut writer) = tokio::io::split(&mut stream);
     let reason = 'connection: loop {
@@ -463,6 +471,15 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
                 _ = stop.changed() => break 'connection Disconnect::Closed,
                 _ = closing.changed() => break 'connection Disconnect::Closed,
                 _ = tokio::time::sleep_until(deadline) => break 'connection Disconnect::IdleTimeout,
+                _ = tokio::time::sleep_until(new_provisioning.as_ref().map_or(deadline, |(due, _)| *due)), if new_provisioning.is_some() => {
+                    let (_, did) = new_provisioning.take().expect("armed follow-up");
+                    let topic = format!("lime/devices/{did}");
+                    if !filters.iter().any(|filter| mqtt::matches(filter, &topic)) { continue; }
+                    let payload = json!({"did":did,"mid":0,"cmd":"newProvisioning","type":0,"data":null}).to_string().into_bytes();
+                    let frame = match encode_publish(&topic, &payload, config) { Ok(frame) => frame, Err(_) => break 'connection Disconnect::Mqtt(MqttFailure::EncodeFailed) };
+                    if let Err((reason, _)) = write_frame(&mut writer, &frame, config.write_timeout, &mut stop, &mut closing).await { break 'connection reason; }
+                    if let Some(id) = &guard.id { guard.publish(Event::Sent(id.clone(), payload)); }
+                }
                 Some(command) = bridge_inputs.recv(), if connected => {
                     if guard.id.as_ref() != Some(&command.target) || !guard.current() {
                         let _ = command.result.send(Delivery::Failed);
@@ -704,6 +721,8 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
             index += 1;
             match action {
                 Action::Provision { operation, request } => {
+                    // A repeated preDeploy re-arms the follow-up; a deploy cancels it.
+                    new_provisioning = None;
                     // A new local incarnation must not inherit old cloud ACK ownership.
                     let detached_bridge = guard.id.is_some()
                         && model.accepts_bridge_generation(model.bridge_generation());
@@ -878,6 +897,10 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
                     );
                     if let Some(error) = outcome.error {
                         break 'connection Disconnect::ThinQ2(error);
+                    }
+                    if request["cmd"] == "preDeploy" {
+                        new_provisioning =
+                            Some((Instant::now() + NEW_PROVISIONING_DELAY, did.to_owned()));
                     }
                     actions.extend(outcome.actions);
                 }
