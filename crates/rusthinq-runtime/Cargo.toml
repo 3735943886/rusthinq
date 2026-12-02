@@ -1,0 +1,11 @@
+[package]
+name = "rusthinq-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sans-IO app runtime: the shared types and the durable device state's decisions"
+
+[dependencies]
+rusthinq-lifecycle = { path = "../rusthinq-lifecycle" }
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true

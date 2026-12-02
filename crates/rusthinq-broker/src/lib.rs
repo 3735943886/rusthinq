@@ -16,6 +16,15 @@ pub struct SessionId {
     pub device: String,
     pub generation: u64,
 }
+/// What a ThinQ1 appliance told about itself over HTTP, before its session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Metadata {
+    pub device_id: String,
+    pub model_name: String,
+    pub device_type: String,
+    pub model_id: String,
+    pub sw_version: String,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Up(SessionId),

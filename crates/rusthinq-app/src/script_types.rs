@@ -1,11 +1,5 @@
-//! Opaque publication scope; independent of the optional Rhai engine.
-use rusthinq_lifecycle::SessionKey;
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Context {
-    pub device: String,
-    pub session: SessionKey,
-    pub generation: u64,
-}
+//! Publication scope and sink; independent of the optional Rhai engine.
+pub use rusthinq_runtime::Context;
 /// Called synchronously after fencing. Implementations must be bounded/nonblocking;
 /// retained MQTT adapters must durably inventory ownership before publication.
 pub trait PublishSink: Send + Sync {

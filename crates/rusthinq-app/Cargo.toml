@@ -21,6 +21,7 @@ rusthinq-server = { path = "../rusthinq-server" }
 tempfile = "3"
 rusthinq-protocol = { path = "../rusthinq-protocol" }
 rusthinq-lifecycle = { path = "../rusthinq-lifecycle" }
+rusthinq-runtime = { path = "../rusthinq-runtime" }
 rusthinq-bridge = { path = "../rusthinq-bridge", optional = true }
 rusthinq-scripting = { path = "../rusthinq-scripting", optional = true }
 tokio = { workspace = true, features = ["signal", "rt-multi-thread", "net", "io-util"] }

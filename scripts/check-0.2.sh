@@ -19,6 +19,7 @@ for wasm_target in wasm32-unknown-unknown wasm32-wasip1; do
     if rustup target list --installed 2>/dev/null | grep -qx "$wasm_target"; then
         cargo check -p rusthinq-scripting --no-default-features --target "$wasm_target" -j 2
         cargo check -p rusthinq-broker --target "$wasm_target" -j 2
+        cargo check -p rusthinq-runtime --target "$wasm_target" -j 2
     fi
 done
 # rusthinq-wasm: its ABI exists only on wasm32, so lint it there; then the loader tests,
