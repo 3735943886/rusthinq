@@ -8,3 +8,4 @@ description = "Sans-IO appliance sessions: the session registry and its shared t
 [dependencies]
 rusthinq-protocol = { path = "../rusthinq-protocol" }
 serde_json.workspace = true
+base64 = "0.23"

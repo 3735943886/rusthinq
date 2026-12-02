@@ -3,7 +3,12 @@
 //! `rusthinq-server` is the tokio host. See `docs/sans-io-broker.md`.
 use rusthinq_protocol::thinq1;
 
+mod connection;
 mod registry;
+pub use connection::{
+    Action, Bridge, Clock, Connection, NEW_PROVISIONING_DELAY, Receipt, Sample, Settings,
+    encode_publish, mqtt_idle_timeout,
+};
 pub use registry::{Entry, Registry};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
