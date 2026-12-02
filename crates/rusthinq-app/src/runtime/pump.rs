@@ -7,6 +7,9 @@ use rusthinq_runtime::{
     state::Store,
 };
 
+/// Tells a test that a storage job began, and holds it.
+#[cfg(test)]
+pub(super) type Gate = (oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
 type Stored = rusthinq_task::Completion<(crate::checkpoint::Checkpoint, io::Result<()>)>;
 enum Waiting {
     Forget(oneshot::Sender<Result<(), rusthinq_server::Reject>>),
@@ -60,6 +63,8 @@ struct Daemon {
     file: Option<crate::checkpoint::Checkpoint>,
     storage_tasks: rusthinq_task::Supervisor,
     store: Option<Stored>,
+    #[cfg(test)]
+    gate: Option<Gate>,
     steps: JoinSet<core::Input>,
     deliveries: JoinSet<core::Input>,
     receipts: BTreeMap<Token, rusthinq_server::Receipt>,
@@ -226,7 +231,14 @@ impl Host for Daemon {
                     .file
                     .take()
                     .ok_or_else(|| Refused::Other("lifecycle checkpoint in use".into()))?;
+                #[cfg(test)]
+                let gate = self.gate.take();
                 self.store = Some(self.storage_tasks.spawn_blocking(move || {
+                    #[cfg(test)]
+                    if let Some((started, released)) = gate {
+                        let _ = started.send(());
+                        let _ = released.recv_timeout(Duration::from_secs(5));
+                    }
                     let result = file.replace(
                         &bytes,
                         ".lifecycle-",
@@ -531,7 +543,7 @@ impl Daemon {
         Ok(())
     }
 }
-/// The next finished job, in the old loop's order of preference; pending while there is none.
+/// The next finished job, in order of preference; pending while there is none.
 async fn job(daemon: &mut Daemon) -> io::Result<core::Input> {
     async fn next(jobs: &mut JoinSet<core::Input>) -> io::Result<core::Input> {
         match jobs.join_next().await {
@@ -774,11 +786,7 @@ fn cleanup_finished(shared: &Shared, result: Result<io::Result<()>, impl std::fm
 }
 impl Runtime {
     pub(super) async fn run_core(mut self, stop: watch::Receiver<bool>) -> io::Result<()> {
-        let storage = self
-            .storage
-            .take()
-            .ok_or_else(|| io::Error::other("lifecycle storage in use"))?;
-        let (file, store): (_, Store) = storage.into_parts();
+        let (file, store): (_, Store) = self.storage.into_parts();
         let config = core::Config {
             grace: self.grace,
             event_capacity: self.event_capacity,
@@ -801,6 +809,8 @@ impl Runtime {
             file: Some(file),
             storage_tasks: self.storage_tasks.clone(),
             store: None,
+            #[cfg(test)]
+            gate: self.store_gate.take(),
             steps: JoinSet::new(),
             deliveries: JoinSet::new(),
             receipts: BTreeMap::new(),
@@ -848,8 +858,8 @@ impl Runtime {
                 }
                 #[cfg(feature = "scripting")]
                 {
-                    self.script_attach.close();
-                    while let Ok(command) = self.script_attach.try_recv() {
+                    self.script_commands.close();
+                    while let Ok(command) = self.script_commands.try_recv() {
                         command.cancel();
                     }
                 }
@@ -868,7 +878,7 @@ impl Runtime {
                 cleanup_finished(&self.shared, cleanup.await);
                 continue;
             }
-            // Nothing else is read while a reload is in flight, as with the old loop.
+            // Nothing else is read while a reload is in flight.
             if pump.core.reloading() {
                 let input = job(&mut pump.daemon).await?;
                 pump.feed(input);
@@ -882,7 +892,7 @@ impl Runtime {
             #[cfg(feature = "scripting")]
             let scripts_open = open && !pump.core.waiting();
             #[cfg(feature = "scripting")]
-            let (cloud, commands) = (&mut self.cloud_scripts, &mut self.script_attach);
+            let (cloud, commands) = (&mut self.cloud_scripts, &mut self.script_commands);
             #[cfg(feature = "scripting")]
             let scripts = async {
                 tokio::select! { biased;

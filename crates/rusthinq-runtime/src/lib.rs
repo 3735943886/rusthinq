@@ -89,6 +89,7 @@ impl DataEncoding {
         }
     }
 }
+/// A ThinQ2 deploy's `data.appInfo` string field, unless empty, oversized or with controls.
 pub fn deploy_field<'a>(deploy: &'a serde_json::Value, field: &str, max: usize) -> Option<&'a str> {
     deploy
         .pointer(&format!("/data/appInfo/{field}"))
@@ -117,4 +118,37 @@ pub fn command_payload(
         .to_string()
         .into_bytes();
     Ok(payload)
+}
+
+#[cfg(test)]
+mod deploy_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn deploy(app_info: serde_json::Value) -> serde_json::Value {
+        json!({"did":"d","cmd":"deploy","kind":"MODEL","data":{"appInfo":app_info}})
+    }
+
+    #[test]
+    fn sw_version_prefers_soft_ver() {
+        let deploy = deploy(json!({"softVer":"2.10.119","appVersion":"clip_hna_v1.9.237"}));
+        assert_eq!(deploy_sw_version(&deploy), Some("2.10.119"));
+    }
+
+    #[test]
+    fn sw_version_falls_back_to_app_version_when_soft_ver_is_empty_or_missing() {
+        let empty = deploy(json!({"softVer":"","appVersion":"clip_bkn_v1.9.238"}));
+        assert_eq!(deploy_sw_version(&empty), Some("clip_bkn_v1.9.238"));
+        let missing = deploy(json!({"appVersion":"clip_bkn_v1.9.238"}));
+        assert_eq!(deploy_sw_version(&missing), Some("clip_bkn_v1.9.238"));
+        assert_eq!(deploy_sw_version(&deploy(json!({"softVer":""}))), None);
+    }
+
+    #[test]
+    fn deploy_fields_reject_oversized_and_control_values() {
+        let deploy =
+            deploy(json!({"DeviceType":"x".repeat(129),"softVer":"1\n2","appVersion":"ok"}));
+        assert_eq!(deploy_field(&deploy, "DeviceType", 128), None);
+        assert_eq!(deploy_sw_version(&deploy), Some("ok"));
+    }
 }

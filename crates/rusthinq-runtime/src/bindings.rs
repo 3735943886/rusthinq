@@ -378,6 +378,47 @@ mod tests {
         bind(&mut bindings, &model, "d", next);
     }
     #[test]
+    fn a_reattachment_to_the_same_session_refuses_the_previous_scripts_result() {
+        let mut model = model();
+        let session = up(&mut model, "d", 1);
+        let mut bindings = Bindings::new(1).unwrap();
+        let binding = bind(&mut bindings, &model, "d", session);
+        let ticket = bindings.invoke(&model.devices(), "d", 1).unwrap();
+        bindings.reconcile(&[]);
+        bindings.retired(binding);
+        bind(&mut bindings, &model, "d", session);
+        assert_eq!(
+            bindings.accept(&model.devices(), &ticket, &outcome(1)),
+            Err(Error::Stale)
+        );
+    }
+    #[test]
+    fn a_removal_invalidates_results_and_an_ended_session_cannot_attach() {
+        let mut model = model();
+        let session = up(&mut model, "d", 1);
+        let mut bindings = Bindings::new(1).unwrap();
+        let binding = bind(&mut bindings, &model, "d", session);
+        let ticket = bindings.invoke(&model.devices(), "d", 1).unwrap();
+        let mut devices = model.devices();
+        devices[0].removal = Some(rusthinq_lifecycle::Removal::Active {
+            operation: 1,
+            step: rusthinq_lifecycle::Step::Close,
+        });
+        assert_eq!(
+            bindings.accept(&devices, &ticket, &outcome(1)),
+            Err(Error::Stale)
+        );
+        bindings.retired(binding);
+        devices[0].removal = None;
+        devices[0].session = None;
+        assert_eq!(
+            bindings
+                .attach(&devices, "d".into(), session, None, true)
+                .unwrap_err(),
+            Error::Stale
+        );
+    }
+    #[test]
     fn an_unused_attachment_binds_nothing() {
         let mut model = model();
         let session = up(&mut model, "d", 1);

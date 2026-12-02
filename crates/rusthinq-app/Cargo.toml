@@ -9,9 +9,6 @@ default = ["bridge", "scripting", "gui"]
 bridge = ["dep:rusthinq-bridge"]
 scripting = ["dep:rusthinq-scripting", "dep:notify", "rusthinq-runtime/scripting"]
 gui = []
-# Runs `Runtime` on the sans-IO core instead of its own loop (docs/sans-io-runtime.md, step 4).
-# Not for releases until the live check.
-sans-io-runtime = []
 
 [dependencies]
 rusthinq-task = { path = "../rusthinq-task" }
