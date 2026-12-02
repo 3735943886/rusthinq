@@ -241,6 +241,8 @@ impl std::fmt::Display for CloudError {
 }
 impl std::error::Error for CloudError {}
 impl From<crate::cloud_account::Error> for CloudError {
+    // `{ .. }` also matches the local-only build's unit variants.
+    #[cfg_attr(not(feature = "bridge"), allow(clippy::unneeded_struct_pattern))]
     fn from(error: crate::cloud_account::Error) -> Self {
         use crate::cloud_account::Error as E;
         match error {
@@ -248,7 +250,6 @@ impl From<crate::cloud_account::Error> for CloudError {
             E::Stopped => Self::Stopped,
             E::InvalidInput => Self::InvalidInput,
             E::Unavailable => Self::Unavailable,
-            // `{ .. }` also matches the local-only build's unit variants.
             E::Remote { .. } => Self::Remote,
             E::Storage => Self::Storage,
             E::Cancelled => Self::Cancelled,

@@ -6,9 +6,9 @@ cargo test --workspace --no-fail-fast -j 2
 cargo clippy --workspace --all-targets -j 2 -- -D warnings
 for rusthinq_features in '' bridge scripting gui bridge,scripting bridge,gui scripting,gui bridge,scripting,gui; do
     if [[ -z "$rusthinq_features" ]]; then
-        cargo check -p rusthinq-app --no-default-features -j 2
+        cargo clippy -p rusthinq-app --no-default-features --all-targets -j 2 -- -D warnings
     else
-        cargo check -p rusthinq-app --no-default-features --features "$rusthinq_features" -j 2
+        cargo clippy -p rusthinq-app --no-default-features --features "$rusthinq_features" --all-targets -j 2 -- -D warnings
     fi
 done
 # The synchronous scripting engine stays free of tokio's I/O runtime, for wasm hosts.

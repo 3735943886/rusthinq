@@ -1437,11 +1437,12 @@ async fn cloud_status(State(app): State<App>) -> Json<Value> {
     let inventory = app
         .handle
         .account_handle()
-        .and_then(|account| account.inventory_snapshot());
+        .and_then(|account| account.inventory_snapshot())
+        .unwrap_or(Value::Null);
     #[cfg(not(feature = "bridge"))]
-    let inventory: Option<Value> = None;
+    let inventory = Value::Null;
     let mut status = app.handle.cloud_status();
-    status["inventory"] = inventory.unwrap_or(Value::Null);
+    status["inventory"] = inventory;
     Json(status)
 }
 #[derive(Deserialize)]
