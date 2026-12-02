@@ -1,8 +1,8 @@
 //! Local ThinQ2 device MQTT service. No external broker, cloud dial, or device semantics.
 use crate::{
-    Command, Config, Delivery, Disconnect, DownlinkRefusal, Entry, Event, Guard, MqttDiagnostic,
-    MqttFailure, Protocol, Receipt, Reject, RejectedPublish, ServerHandle, SessionId, Shared,
-    State,
+    Command, Config, Delivery, Disconnect, DownlinkRefusal, EntryHandle, Event, Guard,
+    MqttDiagnostic, MqttFailure, Protocol, Receipt, Reject, RejectedPublish, ServerHandle,
+    SessionId, Shared,
     tls::{LocalFuture, LocalService, Transport},
     write_frame,
 };
@@ -13,12 +13,7 @@ use rusthinq_protocol::{
     thinq2::{self, Action, Input},
 };
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeSet, HashMap},
-    io,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::HashMap, io, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
     sync::{broadcast, mpsc, oneshot, watch},
@@ -134,15 +129,8 @@ impl Handle {
         active: bool,
     ) -> Result<Receipt, Reject> {
         let state = self.shared.lock();
-        if state.stopped {
-            return Err(Reject::Stopped);
-        }
-        let entry = state
-            .entries
-            .get(&id.device)
-            .filter(|entry| entry.id == *id && entry.ready)
-            .ok_or(Reject::StaleSession)?;
-        let channel = entry.bridge.as_ref().ok_or(Reject::WrongTransport)?;
+        let entry = state.route(id)?;
+        let channel = entry.handle.bridge.as_ref().ok_or(Reject::WrongTransport)?;
         let (result, receive) = oneshot::channel();
         channel
             .try_send(BridgeCommand {
@@ -170,19 +158,13 @@ impl Handle {
         )
         .map_err(|_| Reject::PayloadExceeded)?;
         let state = self.shared.lock();
-        if state.stopped {
-            return Err(Reject::Stopped);
-        }
-        let entry = state
-            .entries
-            .get(&id.device)
-            .filter(|entry| entry.id == *id && entry.ready)
-            .ok_or(Reject::StaleSession)?;
+        let entry = state.route(id)?;
         if entry.protocol != Protocol::ThinQ2 {
             return Err(Reject::WrongTransport);
         }
         let (result, receive) = oneshot::channel();
         entry
+            .handle
             .commands
             .try_send(Command {
                 frame,
@@ -199,24 +181,8 @@ impl Handle {
 impl Broker {
     pub fn new(config: Config, clock: Arc<dyn Clock>) -> Result<Self, Reject> {
         config.validate()?;
-        let (events, _) = broadcast::channel(config.event_capacity);
         let (stop, _) = watch::channel(false);
-        let shared = Arc::new(Shared {
-            stop: stop.clone(),
-            completions: Mutex::new(HashMap::new()),
-            config: config.clone(),
-            events,
-            diagnostics: broadcast::channel(config.event_capacity).0,
-            admissions: watch::channel(()).0,
-            state: Mutex::new(State {
-                entries: HashMap::new(),
-                generation: config.generation_floor,
-                generation_ceiling: config.generation_ceiling,
-                active: BTreeSet::new(),
-                identified: HashMap::new(),
-                stopped: false,
-            }),
-        });
+        let shared = Arc::new(Shared::new(config, stop.clone()));
         Ok(Self {
             shared,
             clock,
@@ -239,24 +205,14 @@ impl Broker {
     }
     /// Signals all connections separately from data queues. Their caller/front door owns joins.
     pub fn stop(&self) {
-        self.shared.lock().stopped = true;
+        self.shared.lock().stop();
         self.stop.send_replace(true);
     }
     pub async fn run<S: AsyncRead + AsyncWrite + Unpin + Send>(&self, stream: S) -> io::Result<()> {
-        let generation = {
-            let mut state = self.shared.lock();
-            if state.stopped || state.active.len() >= self.shared.config.max_connections {
-                return Err(io::Error::other("broker stopped or full"));
-            }
-            state.generation = state
-                .generation
-                .checked_add(1)
-                .filter(|next| *next <= state.generation_ceiling)
-                .ok_or_else(|| io::Error::other("generation exhausted"))?;
-            let generation = state.generation;
-            state.active.insert(generation);
-            generation
-        };
+        let generation = self.shared.lock().admit().map_err(|error| match error {
+            Reject::GenerationExhausted => io::Error::other("generation exhausted"),
+            _ => io::Error::other("broker stopped or full"),
+        })?;
         self.shared.admissions.send_replace(());
         let guard = Guard {
             shared: self.shared.clone(),
@@ -264,16 +220,7 @@ impl Broker {
             reason: Disconnect::Panic,
             generation,
         };
-        let (completed, completion) = watch::channel(false);
-        {
-            let mut completions = self
-                .shared
-                .completions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            completions.retain(|_, receiver| !*receiver.borrow() && receiver.has_changed().is_ok());
-            completions.insert(generation, completion);
-        }
+        let completed = self.shared.track(generation);
         connection(stream, self, guard).await;
         completed.send_replace(true);
         Ok(())
@@ -743,48 +690,28 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
                         break 'connection Disconnect::Mqtt(MqttFailure::DeviceIdTooLong);
                     }
                     {
-                        let mut state = broker.shared.lock();
+                        let shared = &broker.shared;
+                        let mut state = shared.lock();
                         if let Some(previous) = guard.id.as_ref() {
-                            if state.stopped
-                                || !state
-                                    .entries
-                                    .get(&previous.device)
-                                    .is_some_and(|entry| entry.id == *previous)
+                            let (next, removed) = match state.reidentify(previous, guard.generation)
                             {
-                                break 'connection Disconnect::Closed;
-                            }
-                            let Some(next) = state
-                                .generation
-                                .checked_add(1)
-                                .filter(|next| *next <= state.generation_ceiling)
-                            else {
-                                break 'connection Disconnect::ThinQ2(
-                                    thinq2::Error::CounterExhausted,
-                                );
+                                Ok(moved) => moved,
+                                Err(reason) => break 'connection reason,
                             };
-                            state.generation = next;
-                            broker.shared.admissions.send_replace(());
-                            state.active.remove(&guard.generation);
-                            state.active.insert(next);
+                            shared.admissions.send_replace(());
                             let previous_generation = guard.generation;
                             guard.generation = next;
                             {
-                                let mut completions = broker
-                                    .shared
-                                    .completions
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
+                                let mut completions =
+                                    shared.completions.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(completion) = completions.remove(&previous_generation) {
                                     completions.insert(next, completion);
                                 }
                             }
-                            if let Some(old) = state.entries.remove(&previous.device)
+                            if let Some(old) = removed
                                 && old.ready
                             {
-                                let _ = broker
-                                    .shared
-                                    .events
-                                    .send(Event::Down(old.id, Disconnect::Closed));
+                                let _ = shared.events.send(Event::Down(old.id, Disconnect::Closed));
                             }
                             // All queued sends belong to the previous logical incarnation.
                             while let Ok(command) = outbound.try_recv() {
@@ -795,41 +722,18 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
                             device,
                             generation: guard.generation,
                         };
-                        if state.stopped
-                            || state
-                                .identified
-                                .get(&id.device)
-                                .is_some_and(|latest| *latest >= id.generation)
-                        {
-                            break 'connection Disconnect::Closed;
-                        }
-                        if !state.identified.contains_key(&id.device)
-                            && state.identified.len() >= config.max_connections
-                        {
-                            break 'connection Disconnect::Closed;
-                        }
-                        state.identified.insert(id.device.clone(), id.generation);
-                        if let Some(old) = state.entries.insert(
-                            id.device.clone(),
-                            Entry {
-                                protocol: Protocol::ThinQ2,
-                                bridge: Some(bridge_commands.clone()),
-                                id: id.clone(),
-                                commands: commands.clone(),
-                                close: close.clone(),
-                                ready: false,
-                            },
-                        ) {
-                            old.close.send_replace(true);
-                            if old.ready {
-                                let _ = broker
-                                    .shared
-                                    .events
-                                    .send(Event::Down(old.id, Disconnect::Closed));
-                            }
+                        let handle = EntryHandle {
+                            commands: commands.clone(),
+                            bridge: Some(bridge_commands.clone()),
+                            close: close.clone(),
+                        };
+                        match state.identify(id.clone(), Protocol::ThinQ2, false, handle) {
+                            Ok(Some(old)) => shared.replaced(old, true),
+                            Ok(None) => {}
+                            Err(reason) => break 'connection reason,
                         }
                         if detached_bridge {
-                            let _ = broker.shared.events.send(Event::BridgeChanged(
+                            let _ = shared.events.send(Event::BridgeChanged(
                                 id.clone(),
                                 model.bridge_generation(),
                                 false,
@@ -911,17 +815,9 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     {
                         let mut state = broker.shared.lock();
-                        if state.stopped {
+                        if !state.mark_ready(&id) {
                             break 'connection Disconnect::Closed;
                         }
-                        let Some(entry) = state
-                            .entries
-                            .get_mut(&id.device)
-                            .filter(|entry| entry.id == id)
-                        else {
-                            break 'connection Disconnect::Closed;
-                        };
-                        entry.ready = true;
                         ready = true;
                         let _ = broker.shared.events.send(Event::Up(id.clone()));
                         let _ = broker.shared.events.send(Event::Ready(id, deploy));
@@ -1005,14 +901,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         && let Some(message) = will
     {
         let state = broker.shared.lock();
-        if !state.stopped
-            && guard.id.as_ref().is_none_or(|id| {
-                state
-                    .entries
-                    .get(&id.device)
-                    .is_some_and(|entry| entry.id == *id)
-            })
-        {
+        if state.is_current(guard.id.as_ref()) {
             let _ = broker.shared.events.send(Event::Will {
                 generation: guard.generation,
                 session: guard.id.clone(),
