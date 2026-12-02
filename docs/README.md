@@ -22,6 +22,7 @@ Start with the [project README](../README.md) for the TS rethink / Rust 0.1 / Ru
 | [Validation](0.2-validation.md) | Current milestone ledger, compatibility, non-inferiority audit and replay fixtures |
 | [Polling audit](0.2-polling-audit.md) | Refresh ownership and remaining periodic work |
 | [Current constraints review](0.2-limits-review.md) | Implemented contracts, actual constraints and prioritized improvements |
+| [Sans-IO broker (proposal)](sans-io-broker.md) | Moving the appliance MQTT service and session registry into a core without tokio, for wasm hosts |
 
 Each consolidated record has a contents list and section anchors. Implementation
 records retain their development checkpoints; test totals and unresolved items in
