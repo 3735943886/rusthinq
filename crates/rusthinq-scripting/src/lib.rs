@@ -587,4 +587,7 @@ mod tests {
     }
 }
 
+// The file-based harness needs rhai's FileModuleResolver, which rhai leaves out where there
+// is no filesystem (wasm32-unknown-unknown); WASI builds keep it.
+#[cfg(any(not(target_family = "wasm"), not(target_os = "unknown")))]
 pub mod testing;

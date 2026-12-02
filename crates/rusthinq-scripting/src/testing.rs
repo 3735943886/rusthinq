@@ -1,4 +1,6 @@
 //! Offline driver test adapter. Uses the production bounded host and opaque effects.
+// The file-based harness for a scripts checkout: a host, so it may read files (clippy.toml).
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use crate::{Host, Output, drivers::Config};
 use rhai::{
     Array, Dynamic, Engine, EvalAltResult, Map, Scope, module_resolvers::FileModuleResolver,

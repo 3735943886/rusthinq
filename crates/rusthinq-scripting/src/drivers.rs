@@ -1,20 +1,57 @@
-//! Bounded off-thread driver/module preparation, with explicit filesystem ownership.
+//! Bounded off-thread driver/module preparation. Preparation itself reads no files and no
+//! clock: a [`Sources`] answers for one driver or module name at a time, and the caller passes
+//! the message seed. [`Config`] is the filesystem host: a [`Directory`] and the system clock.
+//! Only `directory` (and tests) may touch the filesystem or a clock; clippy enforces it.
 use crate::{Compiled, Error, Limits, context, modules::Source};
 use rhai::{ASTNode, Engine, Expr, OptimizationLevel, Stmt};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::{self, Read},
+    io,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
+
+mod directory;
+pub use directory::{Config, Directory};
+/// Preparation settings that do not depend on where sources live.
 #[derive(Clone, Debug)]
-pub struct Config {
+pub struct Settings {
     pub limits: rusthinq_driver_config::Limits,
-    pub watch: bool,
-    pub directory: PathBuf,
     pub topic_prefix: String,
     pub bindings: BTreeMap<String, String>,
+}
+impl Settings {
+    pub fn validate(&self) -> io::Result<()> {
+        self.limits.validate()?;
+        if self.topic_prefix.is_empty()
+            || self.topic_prefix.len() > 256
+            || self.topic_prefix.contains(['#', '+', '\0'])
+            || self.bindings.len() > 256
+            || self.bindings.iter().any(|(id, model)| {
+                id.is_empty()
+                    || id.len() > 256
+                    || id.chars().any(char::is_control)
+                    || !self::model(model)
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid driver configuration",
+            ));
+        }
+        Ok(())
+    }
+}
+/// One preparation: the device, the model it reports, and what the host decides for it.
+#[derive(Clone, Copy, Debug)]
+pub struct Request<'a> {
+    pub id: &'a str,
+    pub model: &'a str,
+    pub thinq2: bool,
+    pub consumer: bool,
+    /// `(model_name, sw_version)` as the appliance reported them.
+    pub metadata: Option<(&'a str, &'a str)>,
+    /// Seeds the driver's message ids; the filesystem host uses the wall clock in ms.
+    pub message_seed: i64,
 }
 fn name(name: &str) -> bool {
     !name.is_empty()
@@ -29,36 +66,40 @@ fn model(model: &str) -> bool {
     model.len() <= 128 && model.split('.').all(name)
 }
 
-/// Where `name.rhai` lives: the root itself, which holds local overrides and flat
-/// installs, else its `drivers/` or `modules/` subdirectory, a scripts checkout as is.
-fn locate(root: &Path, subdirectory: &str, name: &str) -> PathBuf {
-    let flat = root.join(format!("{name}.rhai"));
-    if flat.exists() {
-        flat
-    } else {
-        root.join(subdirectory).join(format!("{name}.rhai"))
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Kind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
     Driver,
     Module,
 }
 
-fn read(root: &Path, name: &str, kind: Kind, max_source: usize) -> io::Result<String> {
-    read_located(root, name, kind, max_source).map(|(_, source)| source)
+/// Where driver and module sources come from. Names reach it validated; preparation enforces
+/// the size budgets, resolves imports and inheritance, and fingerprints the bundle itself.
+pub trait Sources {
+    /// The source of `name` and its path relative to the source root, for display and
+    /// [`Identity`]. A missing name is `NotFound`. A source may stop reading past
+    /// `max_source` bytes: anything longer is rejected either way.
+    fn read(&self, kind: Kind, name: &str, max_source: usize) -> io::Result<(PathBuf, String)>;
 }
-/// The source and where it was found, relative to the root.
+fn not_found(kind: Kind, name: &str) -> io::Error {
+    let subdirectory = match kind {
+        Kind::Driver => "drivers",
+        Kind::Module => "modules",
+    };
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("{name}.rhai not found in {subdirectory}"),
+    )
+}
+/// Validate the name, read it, and hold it to the source budget.
 fn read_located(
-    root: &Path,
+    sources: &dyn Sources,
     name: &str,
     kind: Kind,
     max_source: usize,
 ) -> io::Result<(PathBuf, String)> {
-    let (valid, subdirectory) = match kind {
-        Kind::Driver => (self::model(name), "drivers"),
-        Kind::Module => (self::name(name), "modules"),
+    let valid = match kind {
+        Kind::Driver => self::model(name),
+        Kind::Module => self::name(name),
     };
     if !valid {
         return Err(io::Error::new(
@@ -66,40 +107,52 @@ fn read_located(
             "invalid driver/module name",
         ));
     }
-    let path = locate(root, subdirectory, name)
-        .canonicalize()
-        .map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{name}.rhai not found in {subdirectory}"),
-            ),
-            _ => error,
-        })?;
-    if !path.starts_with(root) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "driver escapes configured directory",
-        ));
-    }
-    let mut bytes = Vec::new();
-    File::open(&path)?
-        .take(max_source as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max_source {
+    let (path, source) = sources.read(kind, name, max_source)?;
+    if source.len() > max_source {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "driver source exceeded",
         ));
     }
-    let source = String::from_utf8(bytes).map_err(io::Error::other)?;
-    let relative = path
-        .strip_prefix(root)
-        .map_err(io::Error::other)?
-        .to_owned();
-    Ok((relative, source))
+    Ok((path, source))
+}
+/// Sources a host already holds, such as a bundle shipped inside an app. Paths follow the
+/// scripts checkout layout (`drivers/NAME.rhai`, `modules/NAME.rhai`).
+#[derive(Clone, Debug, Default)]
+pub struct Memory {
+    drivers: BTreeMap<String, String>,
+    modules: BTreeMap<String, String>,
+}
+impl Memory {
+    pub fn insert(&mut self, kind: Kind, name: impl Into<String>, source: impl Into<String>) {
+        let files = match kind {
+            Kind::Driver => &mut self.drivers,
+            Kind::Module => &mut self.modules,
+        };
+        files.insert(name.into(), source.into());
+    }
+    pub fn contains(&self, kind: Kind, name: &str) -> bool {
+        match kind {
+            Kind::Driver => self.drivers.contains_key(name),
+            Kind::Module => self.modules.contains_key(name),
+        }
+    }
+}
+impl Sources for Memory {
+    fn read(&self, kind: Kind, name: &str, _: usize) -> io::Result<(PathBuf, String)> {
+        let (files, subdirectory) = match kind {
+            Kind::Driver => (&self.drivers, "drivers"),
+            Kind::Module => (&self.modules, "modules"),
+        };
+        let source = files.get(name).ok_or_else(|| not_found(kind, name))?;
+        Ok((
+            Path::new(subdirectory).join(format!("{name}.rhai")),
+            source.clone(),
+        ))
+    }
 }
 fn modules(
-    root: &Path,
+    sources: &dyn Sources,
     source: &str,
     seen: &mut BTreeSet<String>,
     visiting: &mut BTreeSet<String>,
@@ -143,14 +196,14 @@ fn modules(
                 "cyclic/oversized driver module bundle",
             ));
         }
-        let (path, source) = read_located(root, module, Kind::Module, max_source)?;
+        let (path, source) = read_located(sources, module, Kind::Module, max_source)?;
         *total = total
             .checked_add(source.len() + module.len())
             .filter(|total| *total <= max_source)
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "module source budget exceeded")
             })?;
-        modules(root, &source, seen, visiting, bundle, total, max_source)?;
+        modules(sources, &source, seen, visiting, bundle, total, max_source)?;
         visiting.remove(module);
         seen.insert(module.into());
         bundle.push((
@@ -258,188 +311,154 @@ impl Identity {
         }
     }
 }
-impl Config {
-    #[cfg(feature = "worker")]
-    pub fn worker_config(&self) -> crate::worker::Config {
-        crate::worker::Config {
-            capacity: self.limits.worker_capacity,
-            input_bytes: self.limits.input_bytes,
-            source_bytes: self.limits.source_bytes,
-        }
-    }
-    pub fn validate(&self) -> io::Result<()> {
-        self.limits.validate()?;
-        if !self.directory.is_dir()
-            || self.topic_prefix.is_empty()
-            || self.topic_prefix.len() > 256
-            || self.topic_prefix.contains(['#', '+', '\0'])
-            || self.bindings.len() > 256
-            || self.bindings.iter().any(|(id, model)| {
-                id.is_empty()
-                    || id.len() > 256
-                    || id.chars().any(char::is_control)
-                    || !self::model(model)
-            })
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid driver configuration",
-            ));
-        }
-        Ok(())
-    }
-    /// A driver file exists for this model (bindings are per device and do not apply).
-    pub fn has_driver(&self, model: &str) -> bool {
-        self::model(model)
-            && self.directory.canonicalize().is_ok_and(|root| {
-                locate(&root, "drivers", model)
-                    .canonicalize()
-                    .is_ok_and(|path| path.starts_with(&root) && path.is_file())
-            })
-    }
-    /// Fingerprint only this model and its static module dependencies.
-    pub fn source_revision(&self, id: &str, model: &str) -> io::Result<u64> {
-        self.limits.validate()?;
-        let root = self.directory.canonicalize()?;
-        let model = self.bindings.get(id).map(String::as_str).unwrap_or(model);
-        let source = read(&root, model, Kind::Driver, self.limits.source_bytes)?;
-        let mut bundle = Vec::new();
-        let mut total = source.len();
-        modules(
-            &root,
-            &source,
-            &mut BTreeSet::new(),
-            &mut BTreeSet::new(),
-            &mut bundle,
-            &mut total,
-            self.limits.source_bytes,
-        )?;
-        let bundle: Vec<_> = bundle.into_iter().map(|(module, _)| module).collect();
-        Ok(fingerprint(model, &source, &bundle))
-    }
-    pub fn prepare(
-        &self,
-        id: &str,
-        model: &str,
-        thinq2: bool,
-        consumer: bool,
-    ) -> Result<Compiled, Error> {
-        self.prepare_with_metadata(id, model, thinq2, consumer, None)
-    }
-    pub fn prepare_with_metadata(
-        &self,
-        id: &str,
-        model: &str,
-        thinq2: bool,
-        consumer: bool,
-        metadata: Option<(&str, &str)>,
-    ) -> Result<Compiled, Error> {
-        self.limits
-            .validate()
-            .map_err(|e| Error::Compile(e.to_string()))?;
-        let root = self
-            .directory
-            .canonicalize()
-            .map_err(|e| Error::Compile(e.to_string()))?;
-        let model = self.bindings.get(id).map(String::as_str).unwrap_or(model);
-        let (path, source) = read_located(&root, model, Kind::Driver, self.limits.source_bytes)
-            .map_err(|e| Error::Compile(e.to_string()))?;
-        let mut located = Vec::new();
-        let mut total = source.len();
-        modules(
-            &root,
-            &source,
-            &mut BTreeSet::new(),
-            &mut BTreeSet::new(),
-            &mut located,
-            &mut total,
-            self.limits.source_bytes,
-        )
+/// Fingerprint only this model and its static module dependencies.
+pub fn source_revision(
+    sources: &dyn Sources,
+    settings: &Settings,
+    id: &str,
+    model: &str,
+) -> io::Result<u64> {
+    settings.limits.validate()?;
+    let model = settings
+        .bindings
+        .get(id)
+        .map(String::as_str)
+        .unwrap_or(model);
+    let (_, source) = read_located(sources, model, Kind::Driver, settings.limits.source_bytes)?;
+    let mut bundle = Vec::new();
+    let mut total = source.len();
+    modules(
+        sources,
+        &source,
+        &mut BTreeSet::new(),
+        &mut BTreeSet::new(),
+        &mut bundle,
+        &mut total,
+        settings.limits.source_bytes,
+    )?;
+    let bundle: Vec<_> = bundle.into_iter().map(|(module, _)| module).collect();
+    Ok(fingerprint(model, &source, &bundle))
+}
+/// Compile a device's driver with its modules, inheritance chain and entry points.
+pub fn prepare(
+    sources: &dyn Sources,
+    settings: &Settings,
+    request: Request<'_>,
+) -> Result<Compiled, Error> {
+    let Request {
+        id,
+        model,
+        thinq2,
+        consumer,
+        metadata,
+        message_seed,
+    } = request;
+    settings
+        .limits
+        .validate()
         .map_err(|e| Error::Compile(e.to_string()))?;
-        let (bundle, paths): (Vec<_>, Vec<_>) = located.into_iter().unzip();
-        let mut ctx = context::Config::new(id.into(), model.into());
-        if let Some((name, version)) = metadata {
-            ctx.model_name = name.into();
-            ctx.sw_version = version.into();
-        }
-        ctx.topic_prefix = self.topic_prefix.clone();
-        ctx.thinq2 = thinq2;
-        ctx.driver_api = true;
-        ctx.message_seed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| Error::Compile(e.to_string()))?
-            .as_millis()
-            .try_into()
-            .map_err(|_| Error::GenerationExhausted)?;
-        ctx.state_keys = self.limits.state_keys;
-        ctx.state_bytes = self.limits.state_bytes;
-        let limits = Limits {
-            source_bytes: self.limits.source_bytes,
-            string_bytes: self.limits.string_bytes,
-            operations: self.limits.operations,
-            outputs: self.limits.outputs,
-            output_bytes: self.limits.output_bytes,
-        };
-        let mut chain = Vec::new();
-        inheritance(&bundle, &source, &mut chain).map_err(|e| Error::Compile(e.to_string()))?;
-        let mut compiled = Compiled::with_context(&source, limits, consumer, ctx)?;
-        for base in &chain {
-            let module = bundle.iter().find(|module| &module.name == base);
-            compiled = compiled.with_base(module.map_or("", |module| module.source.as_str()))?;
-        }
-        let mut entry = String::new();
-        entry.push_str("fn __init(ctx,text) {");
-        if compiled.has_function("publish_config", 1) {
-            entry.push_str("publish_config(ctx);");
-        }
-        if compiled.has_function("start", 1) {
-            entry.push_str("start(ctx);");
-        }
-        entry.push_str("}\n");
-        entry.push_str("fn __data(ctx,text) {");
-        if compiled.has_function("on_data", 2) {
-            if thinq2 {
-                entry.push_str("on_data(ctx,hex_decode(text));");
-            } else {
-                entry.push_str("let body=json_parse(bytes_utf8(hex_decode(text))).Body; if body.Format==\"B64\" && body.Data!=() {on_data(ctx,base64_decode(body.Data));}");
-            }
-        }
-        entry.push_str("}\nfn __response(ctx,text) {");
-        if compiled.has_function("on_response", 2) {
-            entry.push_str("on_response(ctx,json_parse(text));");
-        }
-        entry.push_str("}\nfn __cloud(ctx,text) {");
-        if compiled.has_function("on_cloud_event", 2) {
-            entry.push_str("on_cloud_event(ctx,json_parse(text));");
-        }
-        entry.push_str("}\nfn __timer(ctx,text) {");
-        if compiled.has_function("on_timer", 2) {
-            entry.push_str("on_timer(ctx,text);");
-        }
-        entry.push_str("}\nfn __drop(ctx,text) {");
-        if compiled.has_function("on_drop", 1) {
-            entry.push_str("on_drop(ctx);");
-        }
-        // Commands reach the driver unvalidated; any semantic check is the script's.
-        entry.push_str("}\nfn __command(ctx,text) {");
-        if compiled.has_function("on_set_property", 3) {
-            entry.push_str(
-                "let command=json_parse(text);on_set_property(ctx,command.prop,command.value);",
-            );
-        }
-        entry.push_str("}\n");
-        let revision = fingerprint(model, &source, &bundle);
-        let identity = Identity::new(&path, &source, &bundle, &paths);
-        let mut compiled = compiled.with_entry(&entry)?.with_modules(bundle)?;
-        compiled.driver_revision = Some(revision);
-        compiled.driver_identity = Some(std::sync::Arc::new(identity));
-        Ok(compiled)
+    let model = settings
+        .bindings
+        .get(id)
+        .map(String::as_str)
+        .unwrap_or(model);
+    let (path, source) = read_located(sources, model, Kind::Driver, settings.limits.source_bytes)
+        .map_err(|e| Error::Compile(e.to_string()))?;
+    let mut located = Vec::new();
+    let mut total = source.len();
+    modules(
+        sources,
+        &source,
+        &mut BTreeSet::new(),
+        &mut BTreeSet::new(),
+        &mut located,
+        &mut total,
+        settings.limits.source_bytes,
+    )
+    .map_err(|e| Error::Compile(e.to_string()))?;
+    let (bundle, paths): (Vec<_>, Vec<_>) = located.into_iter().unzip();
+    let mut ctx = context::Config::new(id.into(), model.into());
+    if let Some((name, version)) = metadata {
+        ctx.model_name = name.into();
+        ctx.sw_version = version.into();
     }
+    ctx.topic_prefix = settings.topic_prefix.clone();
+    ctx.thinq2 = thinq2;
+    ctx.driver_api = true;
+    ctx.message_seed = message_seed;
+    ctx.state_keys = settings.limits.state_keys;
+    ctx.state_bytes = settings.limits.state_bytes;
+    let limits = Limits {
+        source_bytes: settings.limits.source_bytes,
+        string_bytes: settings.limits.string_bytes,
+        operations: settings.limits.operations,
+        outputs: settings.limits.outputs,
+        output_bytes: settings.limits.output_bytes,
+    };
+    let mut chain = Vec::new();
+    inheritance(&bundle, &source, &mut chain).map_err(|e| Error::Compile(e.to_string()))?;
+    let mut compiled = Compiled::with_context(&source, limits, consumer, ctx)?;
+    for base in &chain {
+        let module = bundle.iter().find(|module| &module.name == base);
+        compiled = compiled.with_base(module.map_or("", |module| module.source.as_str()))?;
+    }
+    let mut entry = String::new();
+    entry.push_str("fn __init(ctx,text) {");
+    if compiled.has_function("publish_config", 1) {
+        entry.push_str("publish_config(ctx);");
+    }
+    if compiled.has_function("start", 1) {
+        entry.push_str("start(ctx);");
+    }
+    entry.push_str("}\n");
+    entry.push_str("fn __data(ctx,text) {");
+    if compiled.has_function("on_data", 2) {
+        if thinq2 {
+            entry.push_str("on_data(ctx,hex_decode(text));");
+        } else {
+            entry.push_str("let body=json_parse(bytes_utf8(hex_decode(text))).Body; if body.Format==\"B64\" && body.Data!=() {on_data(ctx,base64_decode(body.Data));}");
+        }
+    }
+    entry.push_str("}\nfn __response(ctx,text) {");
+    if compiled.has_function("on_response", 2) {
+        entry.push_str("on_response(ctx,json_parse(text));");
+    }
+    entry.push_str("}\nfn __cloud(ctx,text) {");
+    if compiled.has_function("on_cloud_event", 2) {
+        entry.push_str("on_cloud_event(ctx,json_parse(text));");
+    }
+    entry.push_str("}\nfn __timer(ctx,text) {");
+    if compiled.has_function("on_timer", 2) {
+        entry.push_str("on_timer(ctx,text);");
+    }
+    entry.push_str("}\nfn __drop(ctx,text) {");
+    if compiled.has_function("on_drop", 1) {
+        entry.push_str("on_drop(ctx);");
+    }
+    // Commands reach the driver unvalidated; any semantic check is the script's.
+    entry.push_str("}\nfn __command(ctx,text) {");
+    if compiled.has_function("on_set_property", 3) {
+        entry.push_str(
+            "let command=json_parse(text);on_set_property(ctx,command.prop,command.value);",
+        );
+    }
+    entry.push_str("}\n");
+    let revision = fingerprint(model, &source, &bundle);
+    let identity = Identity::new(&path, &source, &bundle, &paths);
+    let mut compiled = compiled.with_entry(&entry)?.with_modules(bundle)?;
+    compiled.driver_revision = Some(revision);
+    compiled.driver_identity = Some(std::sync::Arc::new(identity));
+    Ok(compiled)
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
     use super::*;
+
+    fn read(root: &Path, name: &str, kind: Kind, max_source: usize) -> io::Result<String> {
+        read_located(&Directory::open(root)?, name, kind, max_source).map(|(_, source)| source)
+    }
 
     #[test]
     fn model_ids_may_contain_dots_but_not_empty_parts() {
@@ -621,5 +640,52 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(chain, ["mid", "base"], "aliased imports are not inherited");
         assert!(compiled.unwrap().has_function("on_data", 2));
+    }
+    #[test]
+    fn memory_sources_prepare_like_a_checkout() {
+        let settings = Settings {
+            limits: Default::default(),
+            topic_prefix: "t".into(),
+            bindings: [("bound".to_owned(), "M".to_owned())].into(),
+        };
+        let mut sources = Memory::default();
+        sources.insert(Kind::Driver, "M", "import \"mid\"; fn start(ctx) {}");
+        sources.insert(Kind::Module, "mid", "import \"base\";");
+        sources.insert(Kind::Module, "base", "fn on_data(ctx, data) {}");
+        let request = |id, message_seed| Request {
+            id,
+            model: "Other",
+            thinq2: true,
+            consumer: true,
+            metadata: None,
+            message_seed,
+        };
+        // A binding picks the driver.
+        let compiled = prepare(&sources, &settings, request("bound", 41)).unwrap();
+        assert!(compiled.has_function("on_data", 2), "inherited through mid");
+        let identity = compiled.driver_identity().unwrap();
+        assert_eq!(identity.driver.path, "drivers/M.rhai");
+        let paths: Vec<_> = identity.modules.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(paths, ["modules/base.rhai", "modules/mid.rhai"]);
+        assert_eq!(
+            source_revision(&sources, &settings, "bound", "Other").unwrap(),
+            compiled.driver_revision().unwrap()
+        );
+        let missing = prepare(&sources, &settings, request("unbound", 0)).err();
+        assert!(
+            matches!(missing, Some(Error::Compile(ref e)) if e.contains("Other.rhai not found")),
+            "{missing:?}"
+        );
+        // The source budget holds for sources a host hands over, too.
+        let mut small = settings.clone();
+        small.limits.source_bytes = 16;
+        assert!(prepare(&sources, &small, request("bound", 0)).is_err());
+        // Names are validated before a source is asked.
+        assert_eq!(
+            read_located(&sources, "../M", Kind::Driver, 1024)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }

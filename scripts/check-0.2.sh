@@ -12,10 +12,13 @@ for rusthinq_features in '' bridge scripting gui bridge,scripting bridge,gui scr
     fi
 done
 # The synchronous scripting engine stays free of tokio's I/O runtime, for wasm hosts.
-cargo check -p rusthinq-scripting --no-default-features -j 2
-if rustup target list --installed 2>/dev/null | grep -qx wasm32-wasip1; then
-    cargo check -p rusthinq-scripting --no-default-features --target wasm32-wasip1 -j 2
-fi
+cargo clippy -p rusthinq-scripting --no-default-features --all-targets -j 2 -- -D warnings
+# wasm32-unknown-unknown: no host imports at all; wasm32-wasip1 keeps the file-based harness.
+for wasm_target in wasm32-unknown-unknown wasm32-wasip1; do
+    if rustup target list --installed 2>/dev/null | grep -qx "$wasm_target"; then
+        cargo check -p rusthinq-scripting --no-default-features --target "$wasm_target" -j 2
+    fi
+done
 node --check crates/rusthinq-app/assets/controls.js
 node --check crates/rusthinq-app/assets/cloud-feed.js
 node --check crates/rusthinq-app/assets/ui.js
