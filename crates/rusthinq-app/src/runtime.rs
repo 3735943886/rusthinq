@@ -379,6 +379,7 @@ pub struct Runtime {
     script_schedule: rusthinq_scripting::scheduling::Scheduler<
         crate::scripts::Context,
         Result<crate::scripts::Completion, rusthinq_scripting::Error>,
+        Instant,
     >,
     #[cfg(feature = "scripting")]
     script_results: JoinSet<(

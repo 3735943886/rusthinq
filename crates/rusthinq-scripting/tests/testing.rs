@@ -1,3 +1,5 @@
+// Integration tests set up driver directories on disk (see clippy.toml).
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use rusthinq_scripting::{Error, Host, Output, drivers::Config, testing};
 use std::path::Path;
 

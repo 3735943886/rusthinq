@@ -1,0 +1,25 @@
+# The engine is sans-IO: hosts hand it sources, time and randomness. Only the filesystem
+# host (`drivers/directory.rs`), the file-based test harness (`testing.rs`) and tests may
+# touch the filesystem or a clock. Most of these still compile for wasm32-unknown-unknown
+# and only fail at run time, so a wasm build alone would not catch them.
+disallowed-methods = [
+    { path = "std::fs::read", reason = "take sources from a drivers::Sources" },
+    { path = "std::fs::read_to_string", reason = "take sources from a drivers::Sources" },
+    { path = "std::fs::read_dir", reason = "take sources from a drivers::Sources" },
+    { path = "std::fs::metadata", reason = "take sources from a drivers::Sources" },
+    { path = "std::fs::canonicalize", reason = "take sources from a drivers::Sources" },
+    { path = "std::fs::write", reason = "the engine writes no files" },
+    { path = "std::path::Path::exists", reason = "take sources from a drivers::Sources" },
+    { path = "std::path::Path::is_file", reason = "take sources from a drivers::Sources" },
+    { path = "std::path::Path::is_dir", reason = "take sources from a drivers::Sources" },
+    { path = "std::path::Path::canonicalize", reason = "take sources from a drivers::Sources" },
+    { path = "std::path::Path::metadata", reason = "take sources from a drivers::Sources" },
+    { path = "std::path::Path::read_dir", reason = "take sources from a drivers::Sources" },
+    { path = "std::time::SystemTime::now", reason = "take the time from the caller" },
+    { path = "std::time::Instant::now", reason = "take `now` from the caller (scheduling::Deadline)" },
+    { path = "std::env::var", reason = "configuration comes from the host" },
+]
+disallowed-types = [
+    { path = "std::fs::File", reason = "take sources from a drivers::Sources" },
+    { path = "std::fs::OpenOptions", reason = "the engine writes no files" },
+]
