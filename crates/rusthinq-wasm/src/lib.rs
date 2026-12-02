@@ -28,6 +28,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 mod broker;
+mod runtime;
 
 /// Bumped when a request or response changes incompatibly.
 pub const ABI_VERSION: u32 = 1;
@@ -38,6 +39,7 @@ pub struct Engine {
     sources: Memory,
     devices: BTreeMap<String, Host>,
     broker: broker::Broker,
+    runtime: runtime::Slot,
 }
 impl Default for Engine {
     fn default() -> Self {
@@ -50,6 +52,7 @@ impl Default for Engine {
             sources: Memory::default(),
             devices: BTreeMap::new(),
             broker: broker::Broker::default(),
+            runtime: runtime::Slot::default(),
         }
     }
 }
@@ -182,6 +185,11 @@ fn outputs(outputs: &[Output]) -> Value {
 /// `conn_open`, `conn_feed`, `conn_poll`, `conn_tick`, `conn_command`, `conn_eof`,
 /// `conn_finish`, `route`, `sessions`, `session_close` and `broker_stop`. See `broker.rs` and
 /// `js/broker.mjs`, which drives them from Node sockets.
+///
+/// The app runtime (`rusthinq-runtime`) on top of both: `runtime_open`, `runtime_stored`,
+/// `runtime_step`, `runtime_delivered`, `runtime_command`, `runtime_reload`,
+/// `runtime_forget`, `runtime_devices` and `runtime_stop`. See `runtime.rs` and
+/// `js/runtime.mjs`, which drives it.
 pub fn handle(engine: &mut Engine, request: &str) -> String {
     let response = serde_json::from_str::<Value>(request)
         .map_err(|error| invalid(format!("not JSON: {error}")))
@@ -263,7 +271,12 @@ fn dispatch(engine: &mut Engine, request: &Map<String, Value>) -> Result<Value, 
                 .map(|(id, host)| json!({ "id": id, "generation": host.generation() }))
                 .collect::<Vec<_>>(),
         })),
-        other => broker::dispatch(&mut engine.broker, other, request)
+        "conn_open" if engine.runtime.opening() => Err(failure(
+            "not_ready",
+            "the first generation block is not stored yet",
+        )),
+        other => runtime::dispatch(engine, other, request)
+            .or_else(|| broker::dispatch(&mut engine.broker, other, request))
             .unwrap_or_else(|| Err(invalid(format!("unknown op `{other}`")))),
     }
 }

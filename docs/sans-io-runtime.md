@@ -1,6 +1,6 @@
 # Sans-IO app runtime: design proposal
 
-Status: **decisions settled; steps 1 to 4 implemented, step 5 open**. Based on `master` at `e362801` (driver engine
+Status: **decisions settled; steps 1 to 5 implemented**. Based on `master` at `e362801` (driver engine
 without tokio, `rusthinq-broker`, `rusthinq-wasm`). Follows
 [the broker design](sans-io-broker.md), whose live appliance check is partly done
 ([steps](#steps)).
@@ -355,9 +355,22 @@ Each step leaves the daemon working, with
    the worker budget only. **Not to be released before the rest of the live check:** `on_drop`
    and reconnects around grace, forget and re-pair, fresh provisioning, a longer run. Done
    live on the core: restart, commands, driver reload.
-5. **wasm host.** `impl Host`, the ops above, and `js/broker.mjs` reduced to sockets. Decide
-   there whether the JS pump stays in this repository. Measure on the target: prepare time per
-   driver, longest invocation, memory with several devices.
+5. **wasm host** (done; not tried on a real appliance or on Homey). `rusthinq-wasm` implements
+   `Host` over its broker and sources (`src/runtime.rs`), and `js/runtime.mjs` runs it over
+   Node sockets. The pump stays in this repository, next to the ABI it drives. ABI 1 still:
+   ops were only added. Where it differs from the plan above:
+   - Broker events are queued in the module and taken by the next `runtime_step`, so the core
+     never runs inside a connection's batch. `runtime_tick` is part of `runtime_step`.
+   - `runtime_delivered` returns a delivery; `runtime_reload` also retries a failed
+     preparation; `runtime_devices` lists what the host may show.
+   - `stop` waits for every connection to end first, as the daemon does. Otherwise the
+     sessions still count and `on_drop` output is discarded.
+
+   Measured in Node 22 on an arm64 server, with rusthinq-scripts: preparing a driver takes a
+   median of 13 ms and at most 145 ms (the first one, cold), `__init` a median of 2 ms and at
+   most 66 ms. Wasm memory is 3.6 MB with all 103 sources, 6.6 MB with 11 drivers prepared and
+   47.5 MB with all 103. Not measured: a Homey Pro. A 66 ms call holds Node's event loop that
+   long; Rhai's operation limit is the only bound.
 
 Step 5 gives a provisioned ThinQ2 appliance a full path from its MQTT socket to IL.
 Provisioning a new one still needs HTTPS ([out of scope](#later)). Reconnecting

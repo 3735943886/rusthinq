@@ -36,7 +36,14 @@ const { outputs, error } = engine.invoke({ id: 'dev1', generation, function: '__
   payload)` for commands, events through `onEvent`. TLS, listening and ports stay with the
   host (ThinQ1-era appliances need Node's legacy TLS settings). The LG cloud bridge is not
   offered here. Types are in `js/broker.d.mts`.
+- **The whole runtime.** `js/runtime.mjs` adds sessions, driver selection, timers, `on_drop`,
+  reload and storage on top: `RuntimeHost.open(engine, { load, save, onPublish })`, then
+  `host.serve(socket)` and `host.command(device, prop, value)`. `save` must replace the bytes
+  atomically and resolve only once they are durable; nothing is admitted before the first
+  save. Publications are the driver's own text: their meaning (IL, retained values, entity
+  cleanup) is the consumer's. ThinQ1, provisioning a new appliance (HTTPS) and the LG bridge
+  are not offered. Types are in `js/runtime.d.mts`.
 - `examples/jsonl.rs` runs the same request handling natively. `js/test.mjs` checks that
   wasm and native answer identically, over every driver when `RUSTHINQ_SCRIPTS_CHECKOUT` is
   set. `js/broker.test.mjs` runs simulated appliances over real TCP sockets through the wasm
-  broker. `scripts/check-0.2.sh` runs both.
+  broker, and `js/runtime.test.mjs` with drivers on top. `scripts/check-0.2.sh` runs all three.

@@ -14,7 +14,10 @@ use rusthinq_broker::{
     SessionId, Settings, encode_publish,
 };
 use serde_json::{Map, Value, json};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    time::Duration,
+};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
@@ -26,6 +29,14 @@ pub struct Broker {
     registry: Option<Registry<u32>>,
     connections: HashMap<u32, Connection>,
     next: u32,
+    /// What the runtime has not taken yet, when one is open.
+    events: Option<Events>,
+}
+/// Transport events for the runtime, bounded; what does not fit is counted.
+struct Events {
+    queue: VecDeque<Event>,
+    capacity: usize,
+    lost: u64,
 }
 impl Default for Broker {
     /// The daemon's defaults (`rusthinq_server::Config`).
@@ -42,6 +53,7 @@ impl Default for Broker {
             registry: None,
             connections: HashMap::new(),
             next: 0,
+            events: None,
         }
     }
 }
@@ -54,6 +66,58 @@ impl Broker {
         );
         self.registry
             .get_or_insert_with(|| Registry::new(floor, ceiling, max))
+    }
+    pub(crate) fn existing(&self) -> Option<&Registry<u32>> {
+        self.registry.as_ref()
+    }
+    pub(crate) fn settings(&self) -> &Settings {
+        &self.settings
+    }
+    /// Issue generations of this block only, and keep events for the runtime. False when
+    /// connections were already admitted.
+    pub(crate) fn start(&mut self, floor: u64, ceiling: u64, capacity: usize) -> bool {
+        if self.registry.is_some() {
+            return false;
+        }
+        (self.generation_floor, self.generation_ceiling) = (floor, ceiling);
+        self.events = Some(Events {
+            queue: VecDeque::new(),
+            capacity,
+            lost: 0,
+        });
+        self.registry();
+        true
+    }
+    fn observe(&mut self, event: &Event) {
+        if let Some(events) = &mut self.events {
+            if events.queue.len() < events.capacity {
+                events.queue.push_back(event.clone());
+            } else {
+                events.lost += 1;
+            }
+        }
+    }
+    pub(crate) fn take_lost(&mut self) -> u64 {
+        self.events
+            .as_mut()
+            .map_or(0, |events| std::mem::take(&mut events.lost))
+    }
+    pub(crate) fn pending(&self) -> bool {
+        self.events
+            .as_ref()
+            .is_some_and(|events| !events.queue.is_empty() || events.lost > 0)
+    }
+    pub(crate) fn take_event(&mut self) -> Option<Event> {
+        self.events.as_mut()?.queue.pop_front()
+    }
+    pub(crate) fn extend(&mut self, floor: u64, ceiling: u64) -> Result<(), Reject> {
+        self.registry().extend_generations(floor, ceiling)
+    }
+    /// Close exactly this session; its connection, which the host must destroy.
+    pub(crate) fn close(&mut self, id: &SessionId) -> Option<u32> {
+        let entry = self.registry().close(id).ok()?;
+        self.observe(&Event::Down(id.clone(), Disconnect::Closed));
+        Some(entry.handle)
     }
 }
 
@@ -169,6 +233,7 @@ fn actions(broker: &mut Broker, id: u32, batch: Vec<Action<u32>>) -> (Vec<Value>
             Action::Resolve(receipt, how) => out
                 .push(json!({ "type": "resolve", "receipt": receipt, "delivery": delivery(&how) })),
             Action::Event(happened) => {
+                broker.observe(&happened);
                 out.push(json!({ "type": "event", "event": event(&happened) }))
             }
             Action::Diagnostic(diagnostic) => {
@@ -178,6 +243,7 @@ fn actions(broker: &mut Broker, id: u32, batch: Vec<Action<u32>>) -> (Vec<Value>
                 out.push(json!({ "type": "replaced", "conn": entry.handle }));
                 if entry.ready {
                     let down = Event::Down(entry.id, Disconnect::Closed);
+                    broker.observe(&down);
                     out.push(json!({ "type": "event", "event": event(&down) }));
                 }
             }
@@ -333,6 +399,7 @@ pub(crate) fn dispatch(
             let id = session_of(request)?;
             let entry = broker.registry().close(&id).map_err(reject)?;
             let down = Event::Down(id, Disconnect::Closed);
+            broker.observe(&down);
             Ok(json!({ "conn": entry.handle, "event": event(&down) }))
         })(),
         "broker_stop" => {
