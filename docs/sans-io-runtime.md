@@ -351,10 +351,12 @@ Each step leaves the daemon working, with
    driver, longest invocation, memory with several devices.
 
 Step 5 gives a provisioned ThinQ2 appliance a full path from its MQTT socket to IL.
-Provisioning a new one still needs HTTPS ([out of scope](#later)). **Unverified:** whether an
-appliance asks for `/route` again when it reconnects or powers up. If it does, the wasm host
-cannot serve even provisioned appliances before HTTPS moves, and that step comes before 5.
-Measure it before step 5.
+Provisioning a new one still needs HTTPS ([out of scope](#later)). Reconnecting
+does not seem to need it. Measured on a server (2026-12-02): after a daemon restart, 14
+appliances opened 14 connections to the MQTT port and none to the HTTPS port; one appliance
+(AIR_910604_WW) did the same after a power cycle. So HTTPS need not come before step 5. The
+capture ran on the server, so it does not rule out a `/route` request that went to LG without
+being redirected, and the other models were not power cycled.
 
 <a id="testing"></a>
 ## Testing
