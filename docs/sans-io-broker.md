@@ -1,7 +1,7 @@
 # Sans-IO appliance broker: design proposal
 
-Status: **steps 1 to 4 done; awaiting a live appliance check**. Branch `refactor/sans-io-broker`, on top of PR #133 (driver engine
-without tokio, `rusthinq-wasm`).
+Status: **steps 1 to 4 done and on master** (PRs #133 to #135); the live appliance check is
+partly done, see [the runtime design](sans-io-runtime.md#steps).
 
 This proposal moves the decisions of the ThinQ2 appliance MQTT service
 (`rusthinq-server/src/mqtt.rs`) and of the shared session registry (`State`, `Guard` in
@@ -202,8 +202,8 @@ switches over.
 <a id="steps"></a>
 ## Steps
 
-Done on `refactor/sans-io-broker`: step 1 `b2cbb37`, step 2 `f78ced9`, step 3 `feaacee`, step 4
-(this branch's last commit). Still open: the live appliance check of step 3.
+Done, on master: step 1 `b2cbb37`, step 2 `f78ced9`, step 3 `feaacee`, step 4
+`06b0354`. Still open: the live appliance check of step 3.
 
 Each step leaves the daemon working and the full `check-0.2.sh` passing.
 
@@ -219,7 +219,8 @@ Each step leaves the daemon working and the full `check-0.2.sh` passing.
    and the app's `runtime_mqtt` tests (14) must pass unchanged. Then a live appliance check:
    provisioning a fresh appliance (preDeploy → newProvisioning → deploy), reconnecting,
    commands, timesync, and the cloud bridge if available.
-4. **Expose it to wasm.** New `rusthinq-wasm` ops (ABI 2), such as `conn_open`, `conn_bytes`,
+4. **Expose it to wasm.** New `rusthinq-wasm` ops (still ABI 1: ops were only added), such as
+   `conn_open`, `conn_bytes`,
    `conn_eof`, `conn_tick` and `conn_close`, returning the actions as JSON, plus a JS pump
    over Node `net`/`tls` sockets in the loader. The parity test gains recorded appliance
    sessions.
