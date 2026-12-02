@@ -9,6 +9,7 @@ members = [
     "crates/rusthinq-app",
     "crates/rusthinq-scripting",
     "crates/rusthinq-tools",
+    "crates/rusthinq-wasm",
 ]
 resolver = "2"
 

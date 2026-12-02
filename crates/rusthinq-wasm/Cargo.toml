@@ -1,0 +1,16 @@
+[package]
+name = "rusthinq-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The rusthinq driver engine as a WebAssembly module with a small JSON ABI"
+
+[lib]
+# cdylib: the .wasm a host loads; rlib: native tests of the same request handling.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rusthinq-scripting = { path = "../rusthinq-scripting", default-features = false }
+rusthinq-driver-config = { path = "../rusthinq-driver-config" }
+rusthinq-protocol = { path = "../rusthinq-protocol" }
+serde_json.workspace = true

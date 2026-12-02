@@ -1,0 +1,35 @@
+# rusthinq-wasm
+
+The rusthinq driver engine (`rusthinq-scripting`) as a WebAssembly module, for hosts that are
+not the rusthinq daemon, such as a Homey app.
+
+Built for `wasm32-unknown-unknown`, the module **imports nothing**. The host supplies the driver
+and module sources, the message seed and every input. It gets back the driver outputs:
+publishes, device sends and timer requests. The daemon's behaviour around those outputs
+(delivering them, running timers) stays with the host for now.
+
+```sh
+cargo build -p rusthinq-wasm --release --target wasm32-unknown-unknown
+# target/wasm32-unknown-unknown/release/rusthinq_wasm.wasm
+```
+
+```js
+import { RusthinqWasm } from './js/rusthinq-wasm.mjs';
+
+const engine = await RusthinqWasm.load(readFileSync('rusthinq_wasm.wasm'));
+engine.configure({ topic_prefix: 'rusthinq' });
+engine.sources({ drivers: { MODEL: driverSource }, modules: { base: moduleSource } });
+const { generation } = engine.prepare({ id: 'dev1', model: 'MODEL', thinq2: true, seed: Date.now() });
+const { outputs, error } = engine.invoke({ id: 'dev1', generation, function: '__init', input: '' });
+```
+
+- The ABI (`rq_alloc`, `rq_free`, `rq_call`, `rq_panic`; JSON requests and responses) and
+  every op are documented in [src/lib.rs](src/lib.rs). `js/rusthinq-wasm.mjs` is a
+  dependency-free loader and `js/rusthinq-wasm.d.ts` holds its types.
+- **A Rust panic traps the instance.** Panics abort on this target, so the native engine's
+  `catch_unwind` cannot contain them. The loader turns a trap into `RusthinqTrap`, with the
+  panic message, and refuses every later call. Discard the instance and prepare the devices
+  again in a new one. Script errors are ordinary results and do not trap.
+- `examples/jsonl.rs` runs the same request handling natively. `js/test.mjs` checks that
+  wasm and native answer identically, over every driver when `RUSTHINQ_SCRIPTS_CHECKOUT` is
+  set. `scripts/check-0.2.sh` runs it.
