@@ -11,12 +11,6 @@ for rusthinq_features in '' bridge scripting gui bridge,scripting bridge,gui scr
         cargo check -p rusthinq-app --no-default-features --features "$rusthinq_features" -j 2
     fi
 done
-# The same app tests on the sans-IO core (docs/sans-io-runtime.md, step 4), and its builds.
-cargo test -p rusthinq-app --features sans-io-runtime --no-fail-fast -j 2
-cargo clippy -p rusthinq-app --features sans-io-runtime --all-targets -j 2 -- -D warnings
-for rusthinq_features in '' bridge scripting; do
-    cargo check -p rusthinq-app --no-default-features --features "sans-io-runtime,$rusthinq_features" -j 2
-done
 # The synchronous scripting engine stays free of tokio's I/O runtime, for wasm hosts.
 cargo clippy -p rusthinq-scripting --no-default-features --all-targets -j 2 -- -D warnings
 cargo clippy -p rusthinq-runtime --all-targets -j 2 -- -D warnings

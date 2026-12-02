@@ -1,6 +1,6 @@
 # Sans-IO app runtime: design proposal
 
-Status: **decisions settled; steps 1 to 3 implemented, steps 4 and 5 open**. Based on `master` at `e362801` (driver engine
+Status: **decisions settled; steps 1 to 4 implemented, step 5 open**. Based on `master` at `e362801` (driver engine
 without tokio, `rusthinq-broker`, `rusthinq-wasm`). Follows
 [the broker design](sans-io-broker.md), whose live appliance check is partly done
 ([steps](#steps)).
@@ -342,19 +342,19 @@ Each step leaves the daemon working, with
 3. **Core beside the old loop** (done). `runtime::Runtime` + `Host`, with recording-host tests
    for [semantics](#semantics) 1 to 11, 13 and 14, and random completion order. `Event` and
    `Callbacks` moved to the crate; the old paths re-export them. The old loop still runs.
-   Instead of replaying recorded input, the app's own integration tests run on the core: the
-   off-by-default `sans-io-runtime` feature of `rusthinq-app` swaps the loop for a host of the
-   core (`runtime/pump.rs`), and `check-0.2.sh` runs every app test with and without it.
+   Instead of replaying recorded input, the app's integration tests ran on both loops until
+   step 4.
 
-   Known differences from the old loop, to keep or fix in step 4: a failed join at stop drops
+   Differences from the old loop, kept: a failed join at stop drops
    only that script's `on_drop` output, where the old loop dropped all of it; and with a
    ThinQ2-only transport the protocol of a bound device is read from the registry, where the
-   old loop assumed ThinQ2. A `scripts::Owner` that already holds workers is not taken over.
-4. **Switch the daemon**, in three changes: (a) lifecycle, storage and metadata; (b) scripts
-   and timers; (c) management and stop. (a) and (b) need a working mixed state between them;
-   if that turns out worse than one switch, do one switch and say so in the PR. Then a second
-   live check: reconnect within and beyond grace, driver reload, timers, commands, forget and
-   re-pair, restart.
+   old loop assumed ThinQ2.
+4. **Switch the daemon** (done, in one change: a mixed state between lifecycle and scripts
+   would have kept both loops alive longer). `rusthinq-app`'s `Runtime` assembles the host and
+   its handles, `runtime/pump.rs` runs the core, and the old loop is gone. `scripts::Owner` is
+   the worker budget only. **Not to be released before the rest of the live check:** `on_drop`
+   and reconnects around grace, forget and re-pair, fresh provisioning, a longer run. Done
+   live on the core: restart, commands, driver reload.
 5. **wasm host.** `impl Host`, the ops above, and `js/broker.mjs` reduced to sockets. Decide
    there whether the JS pump stays in this repository. Measure on the target: prepare time per
    driver, longest invocation, memory with several devices.
@@ -378,8 +378,6 @@ being redirected, and the other models were not power cycled.
 - **Existing tests unchanged:** the app's `runtime*` integration tests (54 today, of which
   `runtime_mqtt` 14 and `runtime_scripts` 13), plus the management, driver watch, external
   MQTT and cloud tests.
-- **The same integration tests on both loops** until step 4 removes the old one (in place of
-  the differential run first planned: recorded timing would differ for harmless reasons).
 - **wasm parity:** the same recorded session natively and in Node, comparing publications and
   frames, over every driver when a scripts checkout is given.
 
