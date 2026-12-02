@@ -1,17 +1,46 @@
 //! L5 invocation ordering, admission and timer decisions. The caller executes effects.
 use crate::Error;
-use std::collections::{BTreeMap, VecDeque};
-use tokio::time::Instant;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Duration,
+};
 
-pub struct Scheduler<C, T> {
+/// A point on the caller's clock. The scheduler never reads a clock itself: every decision
+/// takes `now` from the caller, so a host may use tokio's (pausable) clock, std's, or an
+/// integer millisecond clock such as a JavaScript host's ([`Millis`]).
+pub trait Deadline: Copy + Ord {
+    fn checked_add(self, after: Duration) -> Option<Self>;
+}
+impl Deadline for std::time::Instant {
+    fn checked_add(self, after: Duration) -> Option<Self> {
+        std::time::Instant::checked_add(&self, after)
+    }
+}
+#[cfg(feature = "worker")]
+impl Deadline for tokio::time::Instant {
+    fn checked_add(self, after: Duration) -> Option<Self> {
+        tokio::time::Instant::checked_add(&self, after)
+    }
+}
+/// Milliseconds on a host's monotonic clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Millis(pub u64);
+impl Deadline for Millis {
+    fn checked_add(self, after: Duration) -> Option<Self> {
+        let after = u64::try_from(after.as_millis()).ok()?;
+        self.0.checked_add(after).map(Millis)
+    }
+}
+
+pub struct Scheduler<C, T, I> {
     capacity: usize,
     sequence: u64,
     pending: BTreeMap<u64, String>,
     order: BTreeMap<String, VecDeque<u64>>,
     completed: BTreeMap<u64, T>,
-    timers: BTreeMap<(String, String), (C, Instant)>,
+    timers: BTreeMap<(String, String), (C, I)>,
 }
-impl<C, T> Scheduler<C, T> {
+impl<C, T, I: Deadline> Scheduler<C, T, I> {
     pub fn new(capacity: usize) -> Result<Self, Error> {
         if capacity == 0 {
             return Err(Error::InvalidConfig);
@@ -81,7 +110,7 @@ impl<C, T> Scheduler<C, T> {
         context: C,
         after_ms: Option<u64>,
         callback_enabled: bool,
-        now: Instant,
+        now: I,
     ) -> Result<(), String> {
         let key = (device.clone(), name);
         let Some(after_ms) = after_ms else {
@@ -97,15 +126,15 @@ impl<C, T> Scheduler<C, T> {
             return Err("timer capacity exceeded".into());
         }
         let deadline = now
-            .checked_add(std::time::Duration::from_millis(after_ms))
+            .checked_add(Duration::from_millis(after_ms))
             .ok_or("timer deadline exceeded")?;
         self.timers.insert(key, (context, deadline));
         Ok(())
     }
-    pub fn next_deadline(&self) -> Option<Instant> {
+    pub fn next_deadline(&self) -> Option<I> {
         self.timers.values().map(|(_, deadline)| *deadline).min()
     }
-    pub fn due_timers(&mut self, now: Instant) -> Vec<(String, String, C)> {
+    pub fn due_timers(&mut self, now: I) -> Vec<(String, String, C)> {
         let due: Vec<_> = self
             .timers
             .iter()
@@ -139,9 +168,10 @@ impl<C, T> Scheduler<C, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
     #[test]
     fn ordered_release_keeps_budget_and_rejects_wrong_duplicate_and_late_completions() {
-        let mut policy = Scheduler::<(), &str>::new(3).unwrap();
+        let mut policy = Scheduler::<(), &str, Instant>::new(3).unwrap();
         for device in ["a", "a", "b"] {
             let sequence = policy.next_sequence().unwrap();
             policy.admitted(device.into(), sequence).unwrap();
@@ -164,7 +194,7 @@ mod tests {
     }
     #[test]
     fn rebinding_changes_only_that_devices_context_and_keeps_its_deadline() {
-        let mut policy = Scheduler::<u64, ()>::new(1).unwrap();
+        let mut policy = Scheduler::<u64, (), Instant>::new(1).unwrap();
         let now = Instant::now();
         for (device, after) in [("a", 10), ("b", 20)] {
             policy
@@ -183,7 +213,7 @@ mod tests {
     }
     #[test]
     fn timer_replacement_limits_cancellation_and_scope_pruning_are_explicit() {
-        let mut policy = Scheduler::<u64, ()>::new(1).unwrap();
+        let mut policy = Scheduler::<u64, (), Instant>::new(1).unwrap();
         let now = Instant::now();
         for n in 0..64 {
             policy
@@ -225,6 +255,33 @@ mod tests {
         assert!(
             policy
                 .set_timer("a".into(), "disabled".into(), 1, Some(1), false, now)
+                .is_err()
+        );
+    }
+    #[test]
+    fn millisecond_clock_orders_deadlines_and_rejects_overflow() {
+        let mut policy = Scheduler::<u64, (), Millis>::new(1).unwrap();
+        policy
+            .set_timer("a".into(), "late".into(), 1, Some(20), true, Millis(100))
+            .unwrap();
+        policy
+            .set_timer("a".into(), "early".into(), 2, Some(5), true, Millis(100))
+            .unwrap();
+        assert_eq!(policy.next_deadline(), Some(Millis(105)));
+        assert_eq!(
+            policy.due_timers(Millis(110)),
+            vec![("a".into(), "early".into(), 2)]
+        );
+        assert!(
+            policy
+                .set_timer(
+                    "a".into(),
+                    "overflow".into(),
+                    1,
+                    Some(1),
+                    true,
+                    Millis(u64::MAX)
+                )
                 .is_err()
         );
     }

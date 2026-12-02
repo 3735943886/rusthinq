@@ -4,11 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["worker"]
+# The tokio-driven blocking worker. Without it the crate is the synchronous engine
+# (`Compiled`, `Host`, `Scheduler`, driver preparation) and builds for wasm32-wasip1.
+worker = ["dep:tokio", "dep:rusthinq-task"]
+
 [dependencies]
-rusthinq-task = { path = "../rusthinq-task" }
+rusthinq-task = { path = "../rusthinq-task", optional = true }
 rusthinq-driver-config = { path = "../rusthinq-driver-config" }
 rhai = { version = "=1.27.0", features = ["sync", "internals", "serde"] }
-tokio.workspace = true
+tokio = { workspace = true, optional = true }
 rusthinq-protocol = { path = "../rusthinq-protocol" }
 serde_json.workspace = true
 base64 = "0.23"
@@ -16,3 +22,7 @@ sha2 = "0.11"
 
 [dev-dependencies]
 tempfile = "3"
+
+[[test]]
+name = "worker"
+required-features = ["worker"]

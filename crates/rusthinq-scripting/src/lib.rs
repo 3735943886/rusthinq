@@ -5,6 +5,7 @@ pub mod drivers;
 pub mod modules;
 pub mod preparation;
 pub mod scheduling;
+#[cfg(feature = "worker")]
 pub mod worker;
 use rhai::{
     AST, CallFnOptions, Dynamic, Engine, EvalAltResult, Scope,

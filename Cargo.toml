@@ -19,7 +19,9 @@ license = "GPL-2.0-or-later"
 
 [workspace.dependencies]
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+# Only what the portable crates (task, scripting) need; crates doing network I/O add
+# `rt-multi-thread`, `net` and `io-util` themselves so the scripting engine still builds for wasm32.
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 
 # Keep unwind: script/native callback panics are isolated with catch_unwind.
 [profile.release]

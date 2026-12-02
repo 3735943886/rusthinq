@@ -23,7 +23,7 @@ rusthinq-protocol = { path = "../rusthinq-protocol" }
 rusthinq-lifecycle = { path = "../rusthinq-lifecycle" }
 rusthinq-bridge = { path = "../rusthinq-bridge", optional = true }
 rusthinq-scripting = { path = "../rusthinq-scripting", optional = true }
-tokio = { workspace = true, features = ["signal"] }
+tokio = { workspace = true, features = ["signal", "rt-multi-thread", "net", "io-util"] }
 serde_json.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 serde = { version = "1", features = ["derive"] }

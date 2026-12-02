@@ -259,6 +259,7 @@ impl Identity {
     }
 }
 impl Config {
+    #[cfg(feature = "worker")]
     pub fn worker_config(&self) -> crate::worker::Config {
         crate::worker::Config {
             capacity: self.limits.worker_capacity,
