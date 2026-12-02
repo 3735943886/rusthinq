@@ -2,6 +2,7 @@
 
 export type ErrorKind =
   | 'invalid_request' | 'invalid_config' | 'unknown_device' | 'sources' | 'input_exceeded'
+  | 'unknown_connection' | 'stale_session' | 'wrong_transport' | 'payload_exceeded' | 'invalid_json'
   | 'busy' | 'stopped' | 'worker' | 'compile' | 'execution' | 'faulted' | 'stale'
   | 'generation_exhausted';
 
@@ -83,4 +84,34 @@ export declare class RusthinqWasm {
   revision(id: string, model: string): string;
   drop(id: string): boolean;
   devices(): { id: string; generation: number }[];
+}
+
+// ---- Appliance broker (js/broker.mjs) ----
+
+export interface Session { device: string; generation: number }
+
+/** Appliance events. Byte fields are base64 (`b64`); `reason` is the Rust Disconnect, e.g. "Eof". */
+export type ApplianceEvent =
+  | { type: 'up'; session: Session }
+  | { type: 'ready'; session: Session; deploy: unknown }
+  | { type: 'data'; session: Session; b64: string }
+  | { type: 'sent'; session: Session; b64: string }
+  | { type: 'response'; session: Session; body: unknown }
+  | { type: 'down'; session: Session; reason: string }
+  | { type: 'cloud_bound'; session: Session; b64: string }
+  | { type: 'bridged_cloud_bound'; session: Session; bridge_generation: number; b64: string }
+  | { type: 'publish_ignored'; session: Session; reason: string; topic: string; b64: string }
+  | { type: 'bridge_changed'; session: Session; bridge_generation: number; active: boolean }
+  | { type: 'will'; generation: number; session: Session | null; topic: string; b64: string; qos: number; retain: boolean };
+
+export interface BrokerSettings {
+  max_payload?: number; outbound_capacity?: number; idle_timeout_ms?: number;
+  max_connections?: number; generation_floor?: number; generation_ceiling?: number;
+}
+
+export interface ClockSample {
+  /** Wall clock, ms. */
+  mid: number;
+  /** UTC [year % 100, month0, day, hour, minute, second, weekday from Sunday]. */
+  calendar: [number, number, number, number, number, number, number];
 }

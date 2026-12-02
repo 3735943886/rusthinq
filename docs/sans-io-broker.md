@@ -1,6 +1,6 @@
 # Sans-IO appliance broker: design proposal
 
-Status: **accepted, in progress**. Branch `refactor/sans-io-broker`, on top of PR #133 (driver engine
+Status: **steps 1 to 4 done; awaiting a live appliance check**. Branch `refactor/sans-io-broker`, on top of PR #133 (driver engine
 without tokio, `rusthinq-wasm`).
 
 This proposal moves the decisions of the ThinQ2 appliance MQTT service
@@ -201,6 +201,9 @@ switches over.
 
 <a id="steps"></a>
 ## Steps
+
+Done on `refactor/sans-io-broker`: step 1 `b2cbb37`, step 2 `f78ced9`, step 3 `feaacee`, step 4
+(this branch's last commit). Still open: the live appliance check of step 3.
 
 Each step leaves the daemon working and the full `check-0.2.sh` passing.
 
