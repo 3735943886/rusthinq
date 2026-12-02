@@ -14,6 +14,8 @@ rusthinq-scripting = { path = "../rusthinq-scripting", default-features = false 
 rusthinq-driver-config = { path = "../rusthinq-driver-config" }
 rusthinq-protocol = { path = "../rusthinq-protocol" }
 rusthinq-broker = { path = "../rusthinq-broker" }
+rusthinq-lifecycle = { path = "../rusthinq-lifecycle" }
+rusthinq-runtime = { path = "../rusthinq-runtime", features = ["scripting"] }
 base64 = "0.23"
 serde_json.workspace = true
 

@@ -26,6 +26,7 @@ export class ApplianceBroker {
   #engine;
   #onEvent;
   #onDiagnostic;
+  #onEnd;
   #clock;
   #writeTimeoutMs;
   #connections = new Map();
@@ -34,13 +35,14 @@ export class ApplianceBroker {
 
   /**
    * @param {import('./rusthinq-wasm.mjs').RusthinqWasm} engine
-   * @param {{ onEvent?: (event: object) => void, onDiagnostic?: (text: string) => void,
+   * @param {{ onEvent?: (event: object) => void, onDiagnostic?: (text: string) => void, onEnd?: (conn: number) => void,
    *           clock?: () => { mid: number, calendar: number[] }, writeTimeoutMs?: number }} options
    */
-  constructor(engine, { onEvent = () => {}, onDiagnostic = () => {}, clock = systemClock, writeTimeoutMs = 10_000 } = {}) {
+  constructor(engine, { onEvent = () => {}, onDiagnostic = () => {}, onEnd = () => {}, clock = systemClock, writeTimeoutMs = 10_000 } = {}) {
     this.#engine = engine;
     this.#onEvent = onEvent;
     this.#onDiagnostic = onDiagnostic;
+    this.#onEnd = onEnd;
     this.#clock = clock;
     this.#writeTimeoutMs = writeTimeoutMs;
   }
@@ -114,10 +116,20 @@ export class ApplianceBroker {
     this.#connections.get(conn)?.socket.destroy();
   }
 
+  /** Destroy a connection's socket, for a session the core already closed. */
+  destroy(conn) {
+    this.#connections.get(conn)?.socket.destroy();
+  }
+
   /** Refuse new connections and close every open one. */
   stop() {
     const { conns } = this.#engine.call('broker_stop');
     for (const conn of conns) this.#connections.get(conn)?.socket.destroy();
+  }
+
+  /** Connections that have not ended. */
+  get size() {
+    return this.#connections.size;
   }
 
   sessions() {
@@ -205,6 +217,7 @@ export class ApplianceBroker {
     clearTimeout(connection.timer);
     this.#connections.delete(connection.conn);
     connection.socket.destroy();
+    this.#onEnd(connection.conn);
   }
 
   #resolve(receipt, delivery) {

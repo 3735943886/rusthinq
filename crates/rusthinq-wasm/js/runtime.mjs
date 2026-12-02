@@ -1,0 +1,230 @@
+// Runs the app runtime (sessions, drivers, timers, storage) over the wasm broker.
+//
+//   const host = await RuntimeHost.open(engine, { load, save, onPublish, onEvent });
+//   tls.createServer(options, (socket) => host.serve(socket)).listen(8883);
+//   await host.command('device-id', 'power', 'true');
+//   await host.stop();
+//
+// `load()` returns the bytes last saved, or null. `save(bytes)` must replace them atomically
+// and resolve only once they are durable: nothing is admitted before the first save. The
+// bytes name devices and models, so they must not be served publicly (on Homey, /userdata is).
+//
+// After a trap (`onTrap`) the instance is gone: open a new engine from the last saved bytes.
+// `on_drop` did not run then, so mark the devices unavailable yourself.
+import { ApplianceBroker, systemClock } from './broker.mjs';
+import { RusthinqError } from './rusthinq-wasm.mjs';
+
+const base64 = (bytes) => Buffer.from(bytes).toString('base64');
+
+export class RuntimeHost {
+  #engine;
+  #options;
+  #broker;
+  #started = performance.now();
+  #timer = null;
+  #scheduled = null;
+  #requests = new Map();
+  #nextRequest = 0;
+  #saving = Promise.resolve();
+  #trapped = null;
+  #stopping = null;
+  #closed = false;
+  #draining = false;
+  #onStopped = null;
+
+  /**
+   * @param {import('./rusthinq-wasm.mjs').RusthinqWasm} engine configured and with its sources
+   * @returns {Promise<RuntimeHost>} once the first generation block is saved
+   */
+  static async open(engine, options) {
+    const host = new RuntimeHost(engine, options);
+    const stored = await options.load();
+    const opened = engine.call('runtime_open', {
+      ...options.settings, unix_ms: Date.now(), state_b64: stored == null ? null : base64(stored),
+    });
+    const [{ store }] = opened.out;
+    let error = null;
+    try {
+      await options.save(Buffer.from(store, 'base64'));
+    } catch (failure) {
+      error = String(failure?.message ?? failure);
+    }
+    // With an error this rejects, and nothing was admitted.
+    host.#handle(host.#call('runtime_stored', { error }));
+    return host;
+  }
+
+  constructor(engine, options) {
+    this.#engine = engine;
+    this.#options = { onPublish: () => {}, onEvent: () => {}, onDiagnostic: () => {}, onTrap: () => {}, ...options };
+    this.#broker = new ApplianceBroker(engine, {
+      onEvent: () => this.#kick(),
+      onEnd: () => { this.#kick(); this.#stopRuntime(); },
+      onDiagnostic: (text) => this.#options.onDiagnostic(text),
+      clock: this.#options.clock ?? systemClock,
+      writeTimeoutMs: this.#options.writeTimeoutMs,
+    });
+  }
+
+  /** Take over an accepted (TLS) socket; null when admission failed. */
+  serve(socket) {
+    return this.#broker.serve(socket);
+  }
+
+  /** A property write for a device's driver. Resolves once the call is admitted. */
+  command(device, prop, value) {
+    return this.#request('runtime_command', { device, prop, value: String(value) });
+  }
+
+  /** Prepare the device's driver again from the current sources. */
+  reload(device) {
+    return this.#request('runtime_reload', { device });
+  }
+
+  /** Forget a device. Resolves once the removal started; a `removed` event ends it. */
+  forget(device) {
+    return this.#request('runtime_forget', { device });
+  }
+
+  devices() {
+    return this.#engine.call('runtime_devices').devices;
+  }
+
+  sessions() {
+    return this.#broker.sessions();
+  }
+
+  /** Close every connection, run `on_drop`, and resolve once everything is saved. */
+  stop() {
+    if (this.#trapped) return Promise.reject(this.#trapped);
+    this.#stopping ??= new Promise((resolve, reject) => {
+      this.#onStopped = { resolve, reject };
+      this.#background(() => this.#broker.stop());
+      this.#stopRuntime();
+    });
+    return this.#stopping;
+  }
+
+  /** Once every connection ended: a session that is still there would keep `on_drop` unsaid. */
+  #stopRuntime() {
+    if (!this.#onStopped || this.#draining || this.#broker.size > 0) return;
+    this.#draining = true;
+    this.#background(() => this.#handle(this.#call('runtime_stop')));
+  }
+
+  #call(op, fields = {}) {
+    return this.#engine.call(op, {
+      ...fields, mono_ms: Math.floor(performance.now() - this.#started), unix_ms: Date.now(),
+    });
+  }
+
+  /** From a timer or a finished job: there is no caller to reject. */
+  #background(run) {
+    try {
+      this.#act(run);
+    } catch (error) {
+      this.#options.onDiagnostic(`runtime: ${error?.message ?? error}`);
+    }
+  }
+
+  /** Run the engine; a trap ends this host. */
+  #act(run) {
+    if (this.#trapped || this.#closed) return undefined;
+    try {
+      return run();
+    } catch (error) {
+      if (error instanceof RusthinqError) throw error;
+      this.#trap(error);
+      return undefined;
+    }
+  }
+
+  #trap(error) {
+    if (this.#trapped) return;
+    this.#trapped = error;
+    clearTimeout(this.#timer);
+    clearImmediate(this.#scheduled);
+    for (const { reject } of this.#requests.values()) reject(error);
+    this.#requests.clear();
+    this.#onStopped?.reject(error);
+    this.#options.onTrap(error);
+  }
+
+  #request(op, fields) {
+    if (this.#trapped) return Promise.reject(this.#trapped);
+    const request = ++this.#nextRequest;
+    return new Promise((resolve, reject) => {
+      this.#requests.set(request, { resolve, reject });
+      try {
+        this.#act(() => this.#handle(this.#call(op, { ...fields, request })));
+      } catch (error) {
+        this.#requests.delete(request);
+        reject(error);
+      }
+    });
+  }
+
+  /** One step per turn of the event loop, so sockets are served between driver jobs. */
+  #kick() {
+    if (this.#scheduled || this.#trapped || this.#closed) return;
+    this.#scheduled = setImmediate(() => {
+      this.#scheduled = null;
+      this.#background(() => this.#handle(this.#call('runtime_step')));
+    });
+  }
+
+  #handle(reply) {
+    for (const item of reply.out) this.#run(item);
+    clearTimeout(this.#timer);
+    if (reply.more) this.#kick();
+    if (reply.next_deadline_ms != null) {
+      const delay = Math.max(0, reply.next_deadline_ms - (performance.now() - this.#started));
+      // setTimeout's own limit; an early step only looks again.
+      this.#timer = setTimeout(() => this.#kick(), Math.min(Math.ceil(delay) + 1, 2 ** 31 - 1));
+      this.#timer.unref?.();
+    }
+    if (reply.stopped && this.#onStopped) {
+      this.#closed = true;
+      clearTimeout(this.#timer);
+      for (const { reject } of this.#requests.values()) reject(new RusthinqError('stopped', 'stopped'));
+      this.#requests.clear();
+      this.#saving.then(() => this.#onStopped.resolve());
+    }
+  }
+
+  #run(item) {
+    if (item.store !== undefined) {
+      const bytes = Buffer.from(item.store, 'base64');
+      this.#saving = this.#saving
+        .then(() => this.#options.save(bytes))
+        .then(() => null, (error) => String(error?.message ?? error ?? 'save failed'))
+        .then((error) => this.#background(() => this.#handle(this.#call('runtime_stored', { error }))));
+    } else if (item.send) {
+      const { device, generation, payload, receipt } = item.send;
+      this.#broker.send({ device, generation }, payload)
+        .catch(() => 'failed')
+        .then((delivery) => this.#background(() => this.#handle(this.#call('runtime_delivered', { receipt, delivery }))));
+    } else if (item.close !== undefined) {
+      this.#broker.destroy(item.close);
+    } else if (item.publish) {
+      this.#guard(() => this.#options.onPublish(item.publish));
+    } else if (item.reply) {
+      const waiting = this.#requests.get(item.reply.request);
+      this.#requests.delete(item.reply.request);
+      const { error, result } = item.reply;
+      if (error) waiting?.reject(new RusthinqError(error.kind, error.message ?? error.kind));
+      else waiting?.resolve(result);
+    } else if (item.event) {
+      this.#guard(() => this.#options.onEvent(item.event));
+    }
+  }
+
+  /** A consumer's exception must not skip the items behind it. */
+  #guard(run) {
+    try {
+      run();
+    } catch (error) {
+      this.#options.onDiagnostic(`consumer failed: ${error?.message ?? error}`);
+    }
+  }
+}

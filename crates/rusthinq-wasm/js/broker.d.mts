@@ -20,6 +20,8 @@ export declare class ApplianceBroker {
   constructor(engine: RusthinqWasm, options?: {
     onEvent?: (event: ApplianceEvent) => void;
     onDiagnostic?: (text: string) => void;
+    /** A connection ended, with or without a session. */
+    onEnd?: (conn: number) => void;
     clock?: () => ClockSample;
     writeTimeoutMs?: number;
   });
@@ -29,6 +31,8 @@ export declare class ApplianceBroker {
   /** Rejects with RusthinqError (e.g. 'stale_session') before queueing. */
   send(session: Session, payload: string): Promise<Delivery>;
   close(session: Session): void;
+  destroy(conn: number): void;
   stop(): void;
+  readonly size: number;
   sessions(): Session[];
 }

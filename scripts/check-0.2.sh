@@ -32,7 +32,8 @@ if rustup target list --installed 2>/dev/null | grep -qx wasm32-unknown-unknown;
     cargo build -p rusthinq-wasm --release --example jsonl -j 2
     RUSTHINQ_WASM=target/wasm32-unknown-unknown/release/rusthinq_wasm.wasm \
         RUSTHINQ_WASM_NATIVE=target/release/examples/jsonl \
-        node --test crates/rusthinq-wasm/js/test.mjs crates/rusthinq-wasm/js/broker.test.mjs
+        node --test crates/rusthinq-wasm/js/test.mjs crates/rusthinq-wasm/js/broker.test.mjs \
+        crates/rusthinq-wasm/js/runtime.test.mjs
 fi
 node --check crates/rusthinq-app/assets/controls.js
 node --check crates/rusthinq-app/assets/cloud-feed.js
