@@ -33,14 +33,7 @@ impl Default for Config {
         }
     }
 }
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Metadata {
-    pub device_id: String,
-    pub model_name: String,
-    pub device_type: String,
-    pub model_id: String,
-    pub sw_version: String,
-}
+pub use rusthinq_broker::Metadata;
 #[derive(Clone)]
 pub struct Service {
     config: Config,

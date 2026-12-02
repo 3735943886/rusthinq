@@ -22,6 +22,12 @@ impl Deadline for tokio::time::Instant {
         tokio::time::Instant::checked_add(&self, after)
     }
 }
+/// Time since a host's own start.
+impl Deadline for Duration {
+    fn checked_add(self, after: Duration) -> Option<Self> {
+        Duration::checked_add(self, after)
+    }
+}
 /// Milliseconds on a host's monotonic clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Millis(pub u64);

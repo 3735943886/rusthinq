@@ -11,6 +11,7 @@ members = [
     "crates/rusthinq-tools",
     "crates/rusthinq-wasm",
     "crates/rusthinq-broker",
+    "crates/rusthinq-runtime",
 ]
 resolver = "2"
 
