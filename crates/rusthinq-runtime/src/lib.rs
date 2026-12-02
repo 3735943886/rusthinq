@@ -2,6 +2,8 @@
 //! tokio host. See `docs/sans-io-runtime.md`.
 use rusthinq_lifecycle::SessionKey;
 
+#[cfg(feature = "scripting")]
+pub mod bindings;
 pub mod state;
 
 /// Opaque publication scope; independent of the optional Rhai engine.

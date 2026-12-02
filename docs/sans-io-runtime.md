@@ -1,6 +1,6 @@
 # Sans-IO app runtime: design proposal
 
-Status: **decisions settled; step 1 implemented, steps 2 to 5 open**. Based on `master` at `e362801` (driver engine
+Status: **decisions settled; steps 1 and 2 implemented, steps 3 to 5 open**. Based on `master` at `e362801` (driver engine
 without tokio, `rusthinq-broker`, `rusthinq-wasm`). Follows
 [the broker design](sans-io-broker.md), whose live appliance check is partly done
 ([steps](#steps)).
@@ -335,8 +335,10 @@ Each step leaves the daemon working, with
    then its result). `Storage` is now the file host of it. ThinQ1 `Metadata` moved to
    `rusthinq-broker`, since the server produces it. The old paths re-export them.
    `impl Deadline for Duration`. No behaviour change.
-2. **Script fencing.** Split `scripts::Owner` into `Bindings` (core: binding, session,
-   generation, retirement, capacity) and the workers (app). Pure tests for semantics 4 and 14.
+2. **Script fencing** (done). `bindings::Bindings` decides binding, session, generation,
+   retirement and capacity; `scripts::Owner` keeps the workers and shows it their live status
+   before each decision, so the generation is still read where it was. Pure tests for
+   semantics 4 and the attach, retire and stop rules of 14. The queue limit stays the worker's.
 3. **Core beside the old loop.** Add `Runtime` + `Host`, with recording-host tests for every
    point in [semantics](#semantics). The old loop still runs.
 4. **Switch the daemon**, in three changes: (a) lifecycle, storage and metadata; (b) scripts

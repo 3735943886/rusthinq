@@ -13,13 +13,14 @@ for rusthinq_features in '' bridge scripting gui bridge,scripting bridge,gui scr
 done
 # The synchronous scripting engine stays free of tokio's I/O runtime, for wasm hosts.
 cargo clippy -p rusthinq-scripting --no-default-features --all-targets -j 2 -- -D warnings
+cargo clippy -p rusthinq-runtime --all-targets -j 2 -- -D warnings
 # The sans-IO crates build for wasm. wasm32-unknown-unknown has no host imports at all;
 # wasm32-wasip1 keeps the scripting crate's file-based harness.
 for wasm_target in wasm32-unknown-unknown wasm32-wasip1; do
     if rustup target list --installed 2>/dev/null | grep -qx "$wasm_target"; then
         cargo check -p rusthinq-scripting --no-default-features --target "$wasm_target" -j 2
         cargo check -p rusthinq-broker --target "$wasm_target" -j 2
-        cargo check -p rusthinq-runtime --target "$wasm_target" -j 2
+        cargo check -p rusthinq-runtime --features scripting --target "$wasm_target" -j 2
     fi
 done
 # rusthinq-wasm: its ABI exists only on wasm32, so lint it there; then the loader tests,

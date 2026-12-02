@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 description = "Sans-IO app runtime: the shared types and the durable device state's decisions"
 
+[features]
+scripting = ["dep:rusthinq-scripting"]
+
 [dependencies]
+rusthinq-scripting = { path = "../rusthinq-scripting", default-features = false, optional = true }
 rusthinq-lifecycle = { path = "../rusthinq-lifecycle" }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
