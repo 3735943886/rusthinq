@@ -87,6 +87,7 @@ struct Command {
     result: oneshot::Sender<Delivery>,
 }
 /// How the registry reaches a live connection.
+#[derive(Clone)]
 struct EntryHandle {
     commands: mpsc::Sender<Command>,
     bridge: Option<mpsc::Sender<mqtt::BridgeCommand>>,
