@@ -1,8 +1,11 @@
 //! Owned L6 session/lifecycle loop and serialized off-thread persistence.
+// The old loop stays compiled beside the pump until step 4 removes it.
+#![cfg_attr(feature = "sans-io-runtime", allow(dead_code))]
 use crate::lifecycle_storage::Storage;
 #[cfg(feature = "bridge")]
 use rusthinq_bridge::devices::{BridgeHandle, Deregistration, Registration};
 use rusthinq_lifecycle::{Action, Device, Input, Model, SessionKey, Step};
+use rusthinq_runtime::{command_payload, deploy_field, deploy_sw_version};
 use rusthinq_server::{Event as TransportEvent, ServerHandle, SessionId};
 use std::{
     collections::BTreeMap,
@@ -16,54 +19,7 @@ use tokio::{
     time::Instant,
 };
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Event {
-    CloudChanged {
-        device: String,
-    },
-    Injected {
-        session: SessionId,
-        data: Vec<u8>,
-        to_device: bool,
-    },
-    ScriptOutput {
-        context: crate::scripts::Context,
-        payload: String,
-    },
-    ScriptStopped {
-        context: crate::scripts::Context,
-        error: Option<String>,
-    },
-    ScriptExecuted {
-        sequence: u64,
-        context: crate::scripts::Context,
-        error: Option<String>,
-    },
-    ScriptDelivery {
-        context: crate::scripts::Context,
-        delivery: rusthinq_server::Delivery,
-    },
-    Metadata(rusthinq_server::thinq1_http::Metadata),
-    GenerationExtended {
-        ceiling: u64,
-    },
-    GenerationRefillFailed {
-        reason: String,
-    },
-    CleanupFailed {
-        reason: String,
-    },
-    MetadataStored,
-    Lifecycle(Action),
-    Transport(TransportEvent),
-    Lost {
-        transport_events: u64,
-    },
-    Rejected {
-        device: String,
-        reason: String,
-    },
-}
+pub use rusthinq_runtime::Event;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CleanupStatus {
     Disabled,
@@ -327,6 +283,8 @@ mod scripting;
 use scripting::runtime_select;
 #[cfg(not(feature = "scripting"))]
 macro_rules! runtime_select { ($runtime:ident,$stop:ident,$stopping:ident; $($branches:tt)*) => {tokio::select! { biased; $($branches)* }}; }
+#[cfg(feature = "sans-io-runtime")]
+mod pump;
 mod transport;
 use transport::TransportHandle;
 
@@ -406,6 +364,10 @@ pub struct Runtime {
     transport: broadcast::Receiver<TransportEvent>,
     shared: Arc<Shared>,
     capacity: usize,
+    #[cfg(feature = "sans-io-runtime")]
+    grace: Duration,
+    #[cfg(feature = "sans-io-runtime")]
+    event_capacity: usize,
     epoch: Instant,
     deadline: Option<Duration>,
     commands: mpsc::Receiver<ManagementCommand>,
@@ -639,6 +601,10 @@ impl Runtime {
             transport,
             shared,
             capacity,
+            #[cfg(feature = "sans-io-runtime")]
+            grace,
+            #[cfg(feature = "sans-io-runtime")]
+            event_capacity,
             epoch: Instant::now(),
             deadline: None,
             commands: receiver,
@@ -1404,6 +1370,9 @@ impl Runtime {
     /// and drains/join all started storage work, including coalesced final updates.
     pub async fn run(self, stop: watch::Receiver<bool>) -> io::Result<()> {
         let background = self.background_tasks();
+        #[cfg(feature = "sans-io-runtime")]
+        let result = self.run_core(stop).await;
+        #[cfg(not(feature = "sans-io-runtime"))]
         let result = self.run_inner(stop).await;
         let drained = background.shutdown().await;
         result.and(drained)
@@ -1656,37 +1625,6 @@ impl Runtime {
 }
 
 /// A ThinQ2 deploy's `data.appInfo` string field, unless empty, oversized or with controls.
-fn deploy_field<'a>(deploy: &'a serde_json::Value, field: &str, max: usize) -> Option<&'a str> {
-    deploy
-        .pointer(&format!("/data/appInfo/{field}"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|v| !v.is_empty() && v.len() <= max && !v.chars().any(char::is_control))
-}
-
-/// Some modems leave `softVer` empty and report their firmware only in `appVersion`
-/// (upstream rethink d52f6457; 1WPU4CIGCR__2 and 2RSFL2DBN3K_Z show no version here).
-fn deploy_sw_version(deploy: &serde_json::Value) -> Option<&str> {
-    deploy_field(deploy, "softVer", 256).or_else(|| deploy_field(deploy, "appVersion", 256))
-}
-
-fn command_payload(
-    seed: u64,
-    id: &str,
-    cmd: &str,
-    msg_type: i64,
-    data: serde_json::Value,
-) -> Result<Vec<u8>, rusthinq_server::Reject> {
-    if cmd.is_empty() || cmd.len() > 256 || cmd.chars().any(char::is_control) {
-        return Err(rusthinq_server::Reject::InvalidConfig);
-    }
-    let mid =
-        rusthinq_protocol::thinq2::command_mid(seed).ok_or(rusthinq_server::Reject::Stopped)?;
-    let payload = serde_json::json!({"did":id,"mid":mid,"cmd":cmd,"type":msg_type,"data":data})
-        .to_string()
-        .into_bytes();
-    Ok(payload)
-}
-
 #[cfg(test)]
 mod cancellation_tests {
     use super::*;

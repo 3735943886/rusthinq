@@ -1,6 +1,6 @@
 # Sans-IO app runtime: design proposal
 
-Status: **decisions settled; steps 1 and 2 implemented, steps 3 to 5 open**. Based on `master` at `e362801` (driver engine
+Status: **decisions settled; steps 1 to 3 implemented, steps 4 and 5 open**. Based on `master` at `e362801` (driver engine
 without tokio, `rusthinq-broker`, `rusthinq-wasm`). Follows
 [the broker design](sans-io-broker.md), whose live appliance check is partly done
 ([steps](#steps)).
@@ -113,7 +113,7 @@ pub trait Host {
     fn changed(&mut self, change: Change<'_>);   // devices, script state, models, durable, ...
 
     // Work that finishes later: the host returns it as an `Input`.
-    fn start(&mut self, job: Job) -> Result<(), (Error, Job)>;   // a refused job comes back
+    fn start(&mut self, job: Job) -> Result<(), Refused>;
     fn request_stop(&mut self, binding: u64);    // raised when a session goes stale
 
     // Management requests, and bridge checks (defaults: no bridge).
@@ -154,8 +154,8 @@ worker:
   with `Stopped`, each queued reload `Reloaded` with `Stopped`. The call that is running
   finishes. `__drop` runs last and its output returns in `Retired`.
 - Every started job returns exactly one input, also after a stop. A job refused by `start`
-  returns none. `start` must not consume a `Compiled` it refuses: it hands it back, because an
-  attach that only waits for a retirement is tried again with the same one.
+  returns none. An attach that only waits for a retirement is never started, so a refused
+  `Compiled` is not needed again.
 - A host error that ends a worker without `Retire` is reported as `WorkerLost { binding }`. The
   core then treats the device as having no script, as `Owner::generation` does today for a
   stopped worker.
@@ -339,8 +339,17 @@ Each step leaves the daemon working, with
    retirement and capacity; `scripts::Owner` keeps the workers and shows it their live status
    before each decision, so the generation is still read where it was. Pure tests for
    semantics 4 and the attach, retire and stop rules of 14. The queue limit stays the worker's.
-3. **Core beside the old loop.** Add `Runtime` + `Host`, with recording-host tests for every
-   point in [semantics](#semantics). The old loop still runs.
+3. **Core beside the old loop** (done). `runtime::Runtime` + `Host`, with recording-host tests
+   for [semantics](#semantics) 1 to 11, 13 and 14, and random completion order. `Event` and
+   `Callbacks` moved to the crate; the old paths re-export them. The old loop still runs.
+   Instead of replaying recorded input, the app's own integration tests run on the core: the
+   off-by-default `sans-io-runtime` feature of `rusthinq-app` swaps the loop for a host of the
+   core (`runtime/pump.rs`), and `check-0.2.sh` runs every app test with and without it.
+
+   Known differences from the old loop, to keep or fix in step 4: a failed join at stop drops
+   only that script's `on_drop` output, where the old loop dropped all of it; and with a
+   ThinQ2-only transport the protocol of a bound device is read from the registry, where the
+   old loop assumed ThinQ2. A `scripts::Owner` that already holds workers is not taken over.
 4. **Switch the daemon**, in three changes: (a) lifecycle, storage and metadata; (b) scripts
    and timers; (c) management and stop. (a) and (b) need a working mixed state between them;
    if that turns out worse than one switch, do one switch and say so in the PR. Then a second
@@ -369,8 +378,8 @@ being redirected, and the other models were not power cycled.
 - **Existing tests unchanged:** the app's `runtime*` integration tests (54 today, of which
   `runtime_mqtt` 14 and `runtime_scripts` 13), plus the management, driver watch, external
   MQTT and cloud tests.
-- **Differential run during step 3:** record the old loop's inputs and events in the
-  integration tests, replay them through the core, and compare events and publications.
+- **The same integration tests on both loops** until step 4 removes the old one (in place of
+  the differential run first planned: recorded timing would differ for harmless reasons).
 - **wasm parity:** the same recorded session natively and in Node, comparing publications and
   frames, over every driver when a scripts checkout is given.
 
@@ -379,7 +388,7 @@ being redirected, and the other models were not power cycled.
 
 | Risk | Answer |
 | --- | --- |
-| Subtle ordering changes that tests do not see | Synchronous `Host` keeps today's call points; differential run; live check |
+| Subtle ordering changes that tests do not see | Synchronous `Host` keeps today's call points; the app tests on both loops; live check |
 | A host breaks the contract (blocks, re-enters) | `&mut self` stops direct re-entry; document the rest; wasm jobs only queue |
 | A driver stalls Node's event loop | One job per step, measurements in step 5; a worker thread is the fallback |
 | `Host` grows into a second API to keep stable | It is internal to the workspace; only the JSON ABI is versioned |

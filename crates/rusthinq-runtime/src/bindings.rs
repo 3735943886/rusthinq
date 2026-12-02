@@ -109,6 +109,9 @@ impl Bindings {
     pub fn retirement_pending(&self) -> bool {
         !self.retiring.is_empty()
     }
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
     pub fn has_slot(&self) -> bool {
         self.bound.len() + self.retiring.len() < self.capacity
     }

@@ -21,6 +21,10 @@ impl Storage {
         let store = Store::open(file.read(maximum)?.as_deref(), capacity)?;
         Ok(Self { file, store })
     }
+    #[cfg(feature = "sans-io-runtime")]
+    pub(crate) fn into_parts(self) -> (crate::checkpoint::Checkpoint, Store) {
+        (self.file, self.store)
+    }
     pub fn state(&self) -> &State {
         self.store.state()
     }
