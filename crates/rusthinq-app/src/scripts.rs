@@ -2,6 +2,7 @@
 pub use crate::script_types::{Context, PublishSink};
 use rusthinq_lifecycle::{Device, SessionKey};
 use rusthinq_runtime::bindings::{Bindings, Ticket};
+pub use rusthinq_runtime::{Callbacks, DataEncoding};
 use rusthinq_scripting::{
     Compiled, Error, Outcome,
     worker::{Config, Handle, Invocation, Status, Worker},
@@ -19,32 +20,6 @@ pub struct Completion {
 impl Completion {
     pub fn context(&self) -> Context {
         self.ticket.context().clone()
-    }
-}
-#[derive(Clone, Debug, Default)]
-pub struct Callbacks {
-    pub response: Option<String>,
-    /// Receives LG notification JSON, including account events without a device ID.
-    pub cloud: Option<String>,
-    pub data: Option<String>,
-    pub ready: Option<String>,
-    pub timer: Option<String>,
-    pub shutdown: Option<String>,
-    pub data_encoding: DataEncoding,
-}
-#[derive(Clone, Debug, Default)]
-pub enum DataEncoding {
-    #[default]
-    Utf8,
-    /// Lowercase hex preserves every byte without interpreting device semantics or model framing.
-    Hex,
-}
-impl DataEncoding {
-    pub(crate) fn encode(&self, data: &[u8]) -> Result<String, String> {
-        match self {
-            Self::Utf8 => String::from_utf8(data.to_vec()).map_err(|error| error.to_string()),
-            Self::Hex => Ok(rusthinq_protocol::hex::encode(data)),
-        }
     }
 }
 impl Call {
@@ -186,6 +161,10 @@ impl Owner {
     /// Join retired workers before making their budget available to successors.
     pub async fn reap(&mut self) -> Result<(), Error> {
         self.reap_with_outputs().await.map(|_| ())
+    }
+    #[cfg(feature = "sans-io-runtime")]
+    pub(crate) fn capacity(&self) -> usize {
+        self.bindings.capacity()
     }
     pub fn background_tasks(&self) -> rusthinq_task::Supervisor {
         self.tasks.clone()
