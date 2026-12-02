@@ -1,5 +1,5 @@
 // Loader for rusthinq_wasm.wasm (wasm32-unknown-unknown). No dependencies; Node 18+ or a browser.
-// The ABI is documented in crates/rusthinq-wasm/src/lib.rs; types are in rusthinq-wasm.d.ts.
+// The ABI is documented in crates/rusthinq-wasm/src/lib.rs; types are in rusthinq-wasm.d.mts.
 
 /** A request the engine answered with `{error}`. The instance stays usable. */
 export class RusthinqError extends Error {

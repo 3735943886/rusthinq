@@ -1,4 +1,5 @@
-//! The rusthinq driver engine for WebAssembly hosts, behind a small JSON ABI.
+//! The rusthinq driver engine and appliance broker for WebAssembly hosts, behind a small
+//! JSON ABI.
 //!
 //! Built for `wasm32-unknown-unknown`, the module imports nothing: the host hands over driver
 //! sources, time (as message seeds) and every input, and reads back the outputs.
@@ -26,6 +27,8 @@ use rusthinq_scripting::{
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
+mod broker;
+
 /// Bumped when a request or response changes incompatibly.
 pub const ABI_VERSION: u32 = 1;
 
@@ -34,6 +37,7 @@ pub struct Engine {
     settings: Settings,
     sources: Memory,
     devices: BTreeMap<String, Host>,
+    broker: broker::Broker,
 }
 impl Default for Engine {
     fn default() -> Self {
@@ -45,21 +49,22 @@ impl Default for Engine {
             },
             sources: Memory::default(),
             devices: BTreeMap::new(),
+            broker: broker::Broker::default(),
         }
     }
 }
 
-struct Failure {
+pub(crate) struct Failure {
     kind: &'static str,
     message: String,
 }
-fn failure(kind: &'static str, message: impl Into<String>) -> Failure {
+pub(crate) fn failure(kind: &'static str, message: impl Into<String>) -> Failure {
     Failure {
         kind,
         message: message.into(),
     }
 }
-fn invalid(message: impl Into<String>) -> Failure {
+pub(crate) fn invalid(message: impl Into<String>) -> Failure {
     failure("invalid_request", message)
 }
 fn engine_kind(error: &rusthinq_scripting::Error) -> (&'static str, Option<&str>) {
@@ -93,7 +98,7 @@ fn field<'a>(request: &'a Map<String, Value>, name: &str) -> Result<&'a Value, F
         .get(name)
         .ok_or_else(|| invalid(format!("missing `{name}`")))
 }
-fn string<'a>(request: &'a Map<String, Value>, name: &str) -> Result<&'a str, Failure> {
+pub(crate) fn string<'a>(request: &'a Map<String, Value>, name: &str) -> Result<&'a str, Failure> {
     field(request, name)?
         .as_str()
         .ok_or_else(|| invalid(format!("`{name}` must be a string")))
@@ -106,7 +111,7 @@ fn boolean(request: &Map<String, Value>, name: &str, default: bool) -> Result<bo
             .ok_or_else(|| invalid(format!("`{name}` must be a boolean"))),
     }
 }
-fn unsigned(request: &Map<String, Value>, name: &str) -> Result<u64, Failure> {
+pub(crate) fn unsigned(request: &Map<String, Value>, name: &str) -> Result<u64, Failure> {
     field(request, name)?
         .as_u64()
         .ok_or_else(|| invalid(format!("`{name}` must be a non-negative integer")))
@@ -172,6 +177,11 @@ fn outputs(outputs: &[Output]) -> Value {
 /// - `revision {id, model}` → `{revision}`: the fingerprint `prepare` would give now.
 /// - `drop {id}` → `{dropped}`.
 /// - `devices` → `{devices: [{id, generation}]}`.
+///
+/// Appliance connections (ThinQ2 MQTT), for a host that owns the sockets: `broker_configure`,
+/// `conn_open`, `conn_feed`, `conn_poll`, `conn_tick`, `conn_command`, `conn_eof`,
+/// `conn_finish`, `route`, `sessions`, `session_close` and `broker_stop`. See `broker.rs` and
+/// `js/broker.mjs`, which drives them from Node sockets.
 pub fn handle(engine: &mut Engine, request: &str) -> String {
     let response = serde_json::from_str::<Value>(request)
         .map_err(|error| invalid(format!("not JSON: {error}")))
@@ -253,7 +263,8 @@ fn dispatch(engine: &mut Engine, request: &Map<String, Value>) -> Result<Value, 
                 .map(|(id, host)| json!({ "id": id, "generation": host.generation() }))
                 .collect::<Vec<_>>(),
         })),
-        other => Err(invalid(format!("unknown op `{other}`"))),
+        other => broker::dispatch(&mut engine.broker, other, request)
+            .unwrap_or_else(|| Err(invalid(format!("unknown op `{other}`")))),
     }
 }
 

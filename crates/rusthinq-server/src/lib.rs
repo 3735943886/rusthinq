@@ -7,9 +7,14 @@ pub mod provisioning;
 pub mod retained;
 pub mod thinq1_http;
 pub mod tls;
+pub use rusthinq_broker::{
+    Delivery, Disconnect, DownlinkRefusal, Event, MqttDiagnostic, MqttFailure, Protocol, Reject,
+    RejectedPublish, SessionId,
+};
+use rusthinq_broker::{Entry, Registry};
 use rusthinq_protocol::thinq1::{self, Action, Input};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -69,138 +74,6 @@ impl Default for Config {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SessionId {
-    pub device: String,
-    pub generation: u64,
-}
-#[derive(Clone, Debug, PartialEq)]
-pub enum Event {
-    Up(SessionId),
-    Data(SessionId, Vec<u8>),
-    /// Original application payload after a complete device-facing frame write.
-    Sent(SessionId, Vec<u8>),
-    Response(SessionId, serde_json::Value),
-    Down(SessionId, Disconnect),
-    Ready(SessionId, serde_json::Value),
-    CloudBound(SessionId, Vec<u8>),
-    BridgedCloudBound(SessionId, u64, Vec<u8>),
-    /// A publish the session dropped: why, its topic and original payload, for trace logging.
-    PublishIgnored(SessionId, rusthinq_protocol::thinq2::Error, String, Vec<u8>),
-    BridgeChanged(SessionId, u64, bool),
-    /// Raw MQTT Last Will observation; L6 owns publication and retained storage.
-    Will {
-        generation: u64,
-        session: Option<SessionId>,
-        message: rusthinq_protocol::mqtt::Will,
-    },
-}
-/// MQTT connection diagnostics, on their own channel so the event stream stays exact.
-/// 0.1 logged each client's CONNECT and close reason; an appliance failing before it is
-/// identified is otherwise invisible.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MqttDiagnostic {
-    Connected {
-        generation: u64,
-        client: String,
-    },
-    Closed {
-        generation: u64,
-        client: Option<String>,
-        session: Option<SessionId>,
-        ready: bool,
-        reason: Disconnect,
-        rejected: Option<RejectedPublish>,
-        ignored_publishes: u64,
-    },
-    /// What the device asked to receive. A write to an unmatched topic cannot reach it.
-    Subscribed {
-        generation: u64,
-        client: Option<String>,
-        filters: Vec<String>,
-    },
-    /// The first write of its kind on a connection that was refused before reaching the device.
-    DownlinkRefused {
-        generation: u64,
-        client: Option<String>,
-        session: Option<SessionId>,
-        ready: bool,
-        reason: DownlinkRefusal,
-        cmd: Option<String>,
-        payload_len: usize,
-    },
-    /// The first publish of its kind on a connection that the session dropped and kept going.
-    PublishIgnored {
-        generation: u64,
-        client: Option<String>,
-        session: Option<SessionId>,
-        ready: bool,
-        reason: rusthinq_protocol::thinq2::Error,
-        publish: RejectedPublish,
-    },
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DownlinkRefusal {
-    Protocol(rusthinq_protocol::thinq2::Error),
-    NotSubscribed,
-    EncodeFailed,
-}
-/// The publish behind a ThinQ2 protocol rejection. Device strings are bounded; payload values
-/// stay out of diagnostics, and `keys` names only the top-level fields of a JSON object.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RejectedPublish {
-    pub topic: String,
-    pub did: Option<String>,
-    pub cmd: Option<String>,
-    pub keys: Option<Vec<String>>,
-    pub payload_len: usize,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Disconnect {
-    Eof,
-    Closed,
-    Io,
-    WriteTimeout,
-    Protocol(thinq1::Error),
-    ThinQ2(rusthinq_protocol::thinq2::Error),
-    Mqtt(MqttFailure),
-    IdleTimeout,
-    Panic,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MqttFailure {
-    Malformed(rusthinq_protocol::mqtt::Error),
-    Truncated,
-    BeforeConnect,
-    DuplicateConnect,
-    TooManyFilters,
-    PayloadExceeded,
-    Qos2Conflict,
-    Qos2Full,
-    DeviceIdTooLong,
-    DeviceIdChanged,
-    UnsubscribedTopic,
-    EncodeFailed,
-    NotIdentified,
-    UnexpectedAction,
-}
-#[derive(Debug, PartialEq, Eq)]
-pub enum Reject {
-    WrongTransport,
-    InvalidConfig,
-    Busy,
-    StaleSession,
-    PayloadExceeded,
-    InvalidJson,
-    Stopped,
-    GenerationExhausted,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Delivery {
-    Sent,
-    Failed,
-    Unknown,
-}
 /// A queued receipt resolves when the complete frame has been written, not device-ACKed.
 pub struct Receipt(oneshot::Receiver<Delivery>);
 impl Receipt {
@@ -213,22 +86,14 @@ struct Command {
     payload: Vec<u8>,
     result: oneshot::Sender<Delivery>,
 }
-struct Entry {
-    protocol: Protocol,
-    id: SessionId,
+/// How the registry reaches a live connection.
+#[derive(Clone)]
+struct EntryHandle {
     commands: mpsc::Sender<Command>,
     bridge: Option<mpsc::Sender<mqtt::BridgeCommand>>,
     close: watch::Sender<bool>,
-    ready: bool,
 }
-struct State {
-    entries: HashMap<String, Entry>,
-    generation: u64,
-    generation_ceiling: u64,
-    active: BTreeSet<u64>,
-    identified: HashMap<String, u64>,
-    stopped: bool,
-}
+type State = Registry<EntryHandle>;
 struct Shared {
     stop: watch::Sender<bool>,
     state: Mutex<State>,
@@ -239,18 +104,43 @@ struct Shared {
     config: Config,
 }
 impl Shared {
+    fn new(config: Config, stop: watch::Sender<bool>) -> Self {
+        Self {
+            stop,
+            state: Mutex::new(Registry::new(
+                config.generation_floor,
+                config.generation_ceiling,
+                config.max_connections,
+            )),
+            completions: Mutex::new(HashMap::new()),
+            events: broadcast::channel(config.event_capacity).0,
+            diagnostics: broadcast::channel(config.event_capacity).0,
+            admissions: watch::channel(()).0,
+            config,
+        }
+    }
     fn lock(&self) -> MutexGuard<'_, State> {
         // A device panic must not poison shared transport ownership.
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
+    /// Register a connection's completion signal for `close_and_wait`.
+    fn track(&self, generation: u64) -> watch::Sender<bool> {
+        let (completed, completion) = watch::channel(false);
+        let mut completions = self.completions.lock().unwrap_or_else(|e| e.into_inner());
+        completions.retain(|_, receiver| !*receiver.borrow() && receiver.has_changed().is_ok());
+        completions.insert(generation, completion);
+        completed
+    }
+    /// Close a replaced entry's connection; report it Down when it was ready.
+    fn replaced(&self, old: Entry<EntryHandle>, down: bool) {
+        old.handle.close.send_replace(true);
+        if down && old.ready {
+            let _ = self.events.send(Event::Down(old.id, Disconnect::Closed));
+        }
+    }
 }
 #[derive(Clone)]
 pub struct ServerHandle(Arc<Shared>);
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Protocol {
-    ThinQ1,
-    ThinQ2,
-}
 impl ServerHandle {
     pub fn mqtt_diagnostics(&self) -> broadcast::Receiver<MqttDiagnostic> {
         self.0.diagnostics.subscribe()
@@ -258,23 +148,13 @@ impl ServerHandle {
     pub fn protocol(&self, session: &SessionId) -> Result<Protocol, Reject> {
         self.0
             .lock()
-            .entries
-            .get(&session.device)
-            .filter(|entry| entry.id == *session && entry.ready)
+            .ready(session)
             .map(|entry| entry.protocol)
             .ok_or(Reject::StaleSession)
     }
     /// Apply only a durably committed contiguous extension from the owner.
     pub fn extend_generations(&self, floor: u64, ceiling: u64) -> Result<(), Reject> {
-        let mut state = self.0.lock();
-        if state.stopped {
-            return Err(Reject::Stopped);
-        }
-        if floor != state.generation_ceiling || ceiling <= floor {
-            return Err(Reject::InvalidConfig);
-        }
-        state.generation_ceiling = ceiling;
-        Ok(())
+        self.0.lock().extend_generations(floor, ceiling)
     }
     /// Subscribe before reading the budget; includes unidentified admissions and
     /// coalesces bursts without losing the latest budget state.
@@ -282,8 +162,7 @@ impl ServerHandle {
         self.0.admissions.subscribe()
     }
     pub fn generation_budget(&self) -> (u64, u64) {
-        let state = self.0.lock();
-        (state.generation, state.generation_ceiling)
+        self.0.lock().generation_budget()
     }
     /// Close the exact ThinQ1 generation and await transport-future completion.
     /// A Down event is emitted earlier and is not this completion barrier.
@@ -298,7 +177,7 @@ impl ServerHandle {
         let Some(mut completion) = completion else {
             // A completed ThinQ1 task may have been pruned; an active unsupported
             // transport cannot be treated as completed.
-            return if self.0.lock().active.contains(&session.generation) {
+            return if self.0.lock().is_active(session.generation) {
                 Err(Reject::StaleSession)
             } else {
                 Ok(())
@@ -318,27 +197,14 @@ impl ServerHandle {
         self.0.events.subscribe()
     }
     pub fn snapshot(&self) -> Vec<SessionId> {
-        self.0
-            .lock()
-            .entries
-            .values()
-            .filter(|entry| entry.ready)
-            .map(|entry| entry.id.clone())
-            .collect()
+        self.0.lock().snapshot()
     }
     pub fn send(&self, session: &SessionId, payload: &[u8]) -> Result<Receipt, Reject> {
         if payload.len() > self.0.config.max_payload {
             return Err(Reject::PayloadExceeded);
         }
         let state = self.0.lock();
-        if state.stopped {
-            return Err(Reject::Stopped);
-        }
-        let entry = state
-            .entries
-            .get(&session.device)
-            .filter(|entry| entry.id == *session && entry.ready)
-            .ok_or(Reject::StaleSession)?;
+        let entry = state.route(session)?;
         if entry.protocol != Protocol::ThinQ1 {
             return Err(Reject::WrongTransport);
         }
@@ -348,6 +214,7 @@ impl ServerHandle {
             .map_err(|_| Reject::PayloadExceeded)?;
         let (result, receipt) = oneshot::channel();
         entry
+            .handle
             .commands
             .try_send(Command {
                 frame,
@@ -362,21 +229,12 @@ impl ServerHandle {
     }
     /// Generation-targeted close cannot accidentally close a replacement connection.
     pub fn close(&self, session: &SessionId) -> Result<(), Reject> {
-        let mut state = self.0.lock();
-        let entry = state
-            .entries
-            .get(&session.device)
-            .filter(|entry| entry.id == *session && entry.ready)
-            .ok_or(Reject::StaleSession)?;
-        entry.close.send_replace(true);
-        let ready = entry.ready;
-        state.entries.remove(&session.device);
-        if ready {
-            let _ = self
-                .0
-                .events
-                .send(Event::Down(session.clone(), Disconnect::Closed));
-        }
+        let entry = self.0.lock().close(session)?;
+        entry.handle.close.send_replace(true);
+        let _ = self
+            .0
+            .events
+            .send(Event::Down(session.clone(), Disconnect::Closed));
         Ok(())
     }
 }
@@ -389,25 +247,8 @@ pub struct Server {
 impl Server {
     pub fn new(config: Config) -> Result<Self, Reject> {
         config.validate()?;
-        let (events, _) = broadcast::channel(config.event_capacity);
         let (stop, _) = watch::channel(false);
-        let state = State {
-            entries: HashMap::new(),
-            generation: config.generation_floor,
-            generation_ceiling: config.generation_ceiling,
-            active: BTreeSet::new(),
-            identified: HashMap::new(),
-            stopped: false,
-        };
-        let handle = ServerHandle(Arc::new(Shared {
-            stop: stop.clone(),
-            state: Mutex::new(state),
-            completions: Mutex::new(HashMap::new()),
-            events,
-            diagnostics: broadcast::channel(config.event_capacity).0,
-            admissions: watch::channel(()).0,
-            config,
-        }));
+        let handle = ServerHandle(Arc::new(Shared::new(config, stop.clone())));
         Ok(Self {
             handle,
             tasks: JoinSet::new(),
@@ -425,32 +266,11 @@ impl Server {
         if self.tasks.len() >= self.handle.0.config.max_connections {
             return Err(Reject::Busy);
         }
-        let generation = {
-            let mut state = self.handle.0.lock();
-            if state.stopped {
-                return Err(Reject::Stopped);
-            }
-            if state.active.len() >= self.handle.0.config.max_connections {
-                return Err(Reject::Busy);
-            }
-            state.generation = state
-                .generation
-                .checked_add(1)
-                .filter(|next| *next <= state.generation_ceiling)
-                .ok_or(Reject::GenerationExhausted)?;
-            let generation = state.generation;
-            state.active.insert(generation);
-            generation
-        };
+        let generation = self.handle.0.lock().admit()?;
         self.handle.0.admissions.send_replace(());
         let shared = self.handle.0.clone();
         let stop = self.stop.subscribe();
-        let (completed, completion) = watch::channel(false);
-        {
-            let mut completions = shared.completions.lock().unwrap_or_else(|e| e.into_inner());
-            completions.retain(|_, receiver| !*receiver.borrow() && receiver.has_changed().is_ok());
-            completions.insert(generation, completion);
-        }
+        let completed = shared.track(generation);
         self.tasks.spawn(async move {
             run(stream, shared, generation, stop).await;
             completed.send_replace(true);
@@ -462,7 +282,7 @@ impl Server {
         while self.tasks.join_next().await.is_some() {}
     }
     fn stop(&self) {
-        self.handle.0.lock().stopped = true;
+        self.handle.0.lock().stop();
         self.stop.send_replace(true);
     }
 }
@@ -480,25 +300,11 @@ struct Guard {
 }
 impl Guard {
     fn current(&self) -> bool {
-        let state = self.shared.lock();
-        !state.stopped
-            && self.id.as_ref().is_none_or(|id| {
-                state
-                    .entries
-                    .get(&id.device)
-                    .is_some_and(|entry| entry.id == *id)
-            })
+        self.shared.lock().is_current(self.id.as_ref())
     }
     fn publish(&self, event: Event) -> bool {
         let state = self.shared.lock();
-        if state.stopped
-            || !self.id.as_ref().is_some_and(|id| {
-                state
-                    .entries
-                    .get(&id.device)
-                    .is_some_and(|entry| entry.id == *id)
-            })
-        {
+        if !self.id.as_ref().is_some_and(|id| state.owns(id)) {
             return false;
         }
         let _ = self.shared.events.send(event);
@@ -508,28 +314,12 @@ impl Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         let mut state = self.shared.lock();
-        if let Some(id) = &self.id
-            && state
-                .entries
-                .get(&id.device)
-                .is_some_and(|entry| entry.id == *id)
-        {
-            let ready = state
-                .entries
-                .remove(&id.device)
-                .is_some_and(|entry| entry.ready);
-            if ready {
-                let _ = self
-                    .shared
-                    .events
-                    .send(Event::Down(id.clone(), self.reason.clone()));
-            }
+        if let Some(id) = state.finish(self.id.as_ref(), self.generation) {
+            let _ = self
+                .shared
+                .events
+                .send(Event::Down(id, self.reason.clone()));
         }
-        state.active.remove(&self.generation);
-        let oldest = state.active.first().copied();
-        state
-            .identified
-            .retain(|_, latest| oldest.is_some_and(|oldest| oldest <= *latest));
     }
 }
 async fn run<S>(
@@ -585,38 +375,18 @@ async fn run<S>(
             match action {
                 Action::Identified(device) => {
                     let id = SessionId { device, generation };
-                    let mut state = shared.lock();
-                    if state.stopped {
-                        break 'connection Disconnect::Closed;
-                    }
+                    let state = &mut shared.lock();
                     // Admission order fences a slow older handshake, too.
-                    if state
-                        .identified
-                        .get(&id.device)
-                        .is_some_and(|latest| *latest >= generation)
-                    {
-                        break 'connection Disconnect::Closed;
-                    }
-                    // An older unidentified peer can pin history; refuse new identities
-                    // rather than retaining unbounded generation tombstones.
-                    if !state.identified.contains_key(&id.device)
-                        && state.identified.len() >= config.max_connections
-                    {
-                        break 'connection Disconnect::Closed;
-                    }
-                    state.identified.insert(id.device.clone(), generation);
-                    if let Some(old) = state.entries.insert(
-                        id.device.clone(),
-                        Entry {
-                            protocol: Protocol::ThinQ1,
-                            bridge: None,
-                            id: id.clone(),
-                            commands: commands.clone(),
-                            close: close.clone(),
-                            ready: true,
-                        },
-                    ) {
-                        old.close.send_replace(true);
+                    let handle = EntryHandle {
+                        commands: commands.clone(),
+                        bridge: None,
+                        close: close.clone(),
+                    };
+                    match state.identify(id.clone(), Protocol::ThinQ1, true, handle) {
+                        // ThinQ1 has never reported the replaced session Down here.
+                        Ok(Some(old)) => shared.replaced(old, false),
+                        Ok(None) => {}
+                        Err(reason) => break 'connection reason,
                     }
                     guard.id = Some(id.clone());
                     let _ = shared.events.send(Event::Up(id));
