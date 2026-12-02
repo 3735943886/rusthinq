@@ -1,0 +1,11 @@
+[package]
+name = "rusthinq-broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sans-IO appliance sessions: the session registry and its shared types"
+
+[dependencies]
+rusthinq-protocol = { path = "../rusthinq-protocol" }
+serde_json.workspace = true
+base64 = "0.23"

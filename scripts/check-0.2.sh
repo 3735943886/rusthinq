@@ -13,21 +13,24 @@ for rusthinq_features in '' bridge scripting gui bridge,scripting bridge,gui scr
 done
 # The synchronous scripting engine stays free of tokio's I/O runtime, for wasm hosts.
 cargo clippy -p rusthinq-scripting --no-default-features --all-targets -j 2 -- -D warnings
-# wasm32-unknown-unknown: no host imports at all; wasm32-wasip1 keeps the file-based harness.
+# The sans-IO crates build for wasm. wasm32-unknown-unknown has no host imports at all;
+# wasm32-wasip1 keeps the scripting crate's file-based harness.
 for wasm_target in wasm32-unknown-unknown wasm32-wasip1; do
     if rustup target list --installed 2>/dev/null | grep -qx "$wasm_target"; then
         cargo check -p rusthinq-scripting --no-default-features --target "$wasm_target" -j 2
+        cargo check -p rusthinq-broker --target "$wasm_target" -j 2
     fi
 done
 # rusthinq-wasm: its ABI exists only on wasm32, so lint it there; then the loader tests,
-# and wasm/native parity over every driver when a scripts checkout is given.
+# wasm/native parity over every driver when a scripts checkout is given, and appliance
+# sessions over real sockets through the wasm broker.
 if rustup target list --installed 2>/dev/null | grep -qx wasm32-unknown-unknown; then
     cargo clippy -p rusthinq-wasm --target wasm32-unknown-unknown -j 2 -- -D warnings
     cargo build -p rusthinq-wasm --release --target wasm32-unknown-unknown -j 2
     cargo build -p rusthinq-wasm --release --example jsonl -j 2
     RUSTHINQ_WASM=target/wasm32-unknown-unknown/release/rusthinq_wasm.wasm \
         RUSTHINQ_WASM_NATIVE=target/release/examples/jsonl \
-        node --test crates/rusthinq-wasm/js/test.mjs
+        node --test crates/rusthinq-wasm/js/test.mjs crates/rusthinq-wasm/js/broker.test.mjs
 fi
 node --check crates/rusthinq-app/assets/controls.js
 node --check crates/rusthinq-app/assets/cloud-feed.js

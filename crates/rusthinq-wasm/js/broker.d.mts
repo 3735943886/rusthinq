@@ -1,0 +1,34 @@
+import type { ApplianceEvent, BrokerSettings, ClockSample, RusthinqWasm, Session } from './rusthinq-wasm.mjs';
+
+export declare function systemClock(): ClockSample;
+
+export type Delivery = 'sent' | 'failed' | 'unknown';
+
+export interface Socket {
+  on(event: 'data', listener: (data: Uint8Array) => void): unknown;
+  on(event: 'end' | 'close', listener: () => void): unknown;
+  on(event: 'error', listener: (error: Error) => void): unknown;
+  write(data: Uint8Array, callback: (error?: Error | null) => void): unknown;
+  pause(): unknown;
+  resume(): unknown;
+  destroy(): unknown;
+  readonly destroyed: boolean;
+  readonly writable: boolean;
+}
+
+export declare class ApplianceBroker {
+  constructor(engine: RusthinqWasm, options?: {
+    onEvent?: (event: ApplianceEvent) => void;
+    onDiagnostic?: (text: string) => void;
+    clock?: () => ClockSample;
+    writeTimeoutMs?: number;
+  });
+  configure(settings: BrokerSettings): Record<string, never>;
+  /** The connection id, or null when admission failed (the socket is closed). */
+  serve(socket: Socket): number | null;
+  /** Rejects with RusthinqError (e.g. 'stale_session') before queueing. */
+  send(session: Session, payload: string): Promise<Delivery>;
+  close(session: Session): void;
+  stop(): void;
+  sessions(): Session[];
+}

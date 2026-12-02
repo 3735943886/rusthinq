@@ -3,7 +3,7 @@ name = "rusthinq-wasm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The rusthinq driver engine as a WebAssembly module with a small JSON ABI"
+description = "The rusthinq driver engine and appliance broker as a WebAssembly module with a small JSON ABI"
 
 [lib]
 # cdylib: the .wasm a host loads; rlib: native tests of the same request handling.
@@ -13,4 +13,9 @@ crate-type = ["cdylib", "rlib"]
 rusthinq-scripting = { path = "../rusthinq-scripting", default-features = false }
 rusthinq-driver-config = { path = "../rusthinq-driver-config" }
 rusthinq-protocol = { path = "../rusthinq-protocol" }
+rusthinq-broker = { path = "../rusthinq-broker" }
+base64 = "0.23"
 serde_json.workspace = true
+
+[dev-dependencies]
+base64 = "0.23"

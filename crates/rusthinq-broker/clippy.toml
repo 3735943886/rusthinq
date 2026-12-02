@@ -1,0 +1,24 @@
+# Sans-IO: hosts own sockets, time and files; the broker core touches none of them.
+# Most of these still compile for wasm32-unknown-unknown and only fail at run time, so a
+# wasm build alone would not catch them.
+disallowed-methods = [
+    { path = "std::fs::read", reason = "the host owns files" },
+    { path = "std::fs::read_to_string", reason = "the host owns files" },
+    { path = "std::fs::read_dir", reason = "the host owns files" },
+    { path = "std::fs::metadata", reason = "the host owns files" },
+    { path = "std::fs::canonicalize", reason = "the host owns files" },
+    { path = "std::fs::write", reason = "the host owns files" },
+    { path = "std::path::Path::exists", reason = "the host owns files" },
+    { path = "std::path::Path::is_file", reason = "the host owns files" },
+    { path = "std::path::Path::is_dir", reason = "the host owns files" },
+    { path = "std::path::Path::canonicalize", reason = "the host owns files" },
+    { path = "std::path::Path::metadata", reason = "the host owns files" },
+    { path = "std::path::Path::read_dir", reason = "the host owns files" },
+    { path = "std::time::SystemTime::now", reason = "take the time from the caller" },
+    { path = "std::time::Instant::now", reason = "take `now` from the caller" },
+    { path = "std::env::var", reason = "configuration comes from the host" },
+]
+disallowed-types = [
+    { path = "std::fs::File", reason = "the host owns files" },
+    { path = "std::fs::OpenOptions", reason = "the host owns files" },
+]
