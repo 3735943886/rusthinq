@@ -1,7 +1,7 @@
 //! The connection core driven by a simulated host that follows the documented action rules.
 use rusthinq_broker::{
-    Action, Clock, Connection, Delivery, Disconnect, DownlinkRefusal, Event, MqttDiagnostic,
-    MqttFailure, Registry, Sample, Settings, encode_publish,
+    Action, BadPacket, Clock, Connection, Delivery, Disconnect, DownlinkRefusal, Event,
+    MqttDiagnostic, MqttFailure, Registry, Sample, Settings, encode_publish,
 };
 use rusthinq_protocol::mqtt;
 use serde_json::{Value, json};
@@ -334,7 +334,9 @@ fn protocol_violations_close_with_their_reason() {
         (&[0xe0, 0], Disconnect::Mqtt(MqttFailure::BeforeConnect)),
         (
             &[0x10, 0],
-            Disconnect::Mqtt(MqttFailure::Malformed(mqtt::Error::Malformed)),
+            Disconnect::Mqtt(MqttFailure::Malformed(mqtt::Error::Malformed(
+                mqtt::Check::Truncated,
+            ))),
         ),
     ];
     for (bytes, reason) in cases {
@@ -369,6 +371,51 @@ fn protocol_violations_close_with_their_reason() {
         host.seen.last(),
         Some(&Seen::Closed(Disconnect::Mqtt(MqttFailure::TooManyFilters)))
     );
+}
+
+#[test]
+fn a_malformed_packet_is_described_when_the_connection_closes() {
+    let connect = connect("x", 0);
+    let filler = "a".repeat(40);
+    let bad_filter = subscribe(1, &[&format!("#/{filler}")]);
+    let cases = [
+        // A bad packet with a length: the head is bounded, the packet before it is named.
+        (
+            bad_filter.clone(),
+            mqtt::Check::Filter,
+            Some(bad_filter.len()),
+            0,
+        ),
+        // A fixed header without a usable length.
+        (vec![0x30, 0x80, 0], mqtt::Check::LengthEncoding, None, 3),
+    ];
+    for (bytes, check, length, buffered) in cases {
+        let mut host = Host::new();
+        let conn = host.open();
+        assert!(host.send(conn, &connect));
+        assert!(!host.send(conn, &bytes));
+        let reason = Disconnect::Mqtt(MqttFailure::Malformed(mqtt::Error::Malformed(check)));
+        assert_eq!(host.seen.last(), Some(&Seen::Closed(reason)));
+        let bad_packet = host.seen.iter().find_map(|seen| match seen {
+            Seen::Diagnostic(MqttDiagnostic::Closed { bad_packet, .. }) => bad_packet.clone(),
+            _ => None,
+        });
+        let head: String = bytes
+            .iter()
+            .take(BadPacket::HEAD)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            bad_packet,
+            Some(BadPacket {
+                head,
+                length,
+                buffered,
+                decoded: 1,
+                previous: Some((0x10, connect.len())),
+            })
+        );
+    }
 }
 
 #[test]

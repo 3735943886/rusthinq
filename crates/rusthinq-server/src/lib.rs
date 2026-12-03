@@ -8,8 +8,8 @@ pub mod retained;
 pub mod thinq1_http;
 pub mod tls;
 pub use rusthinq_broker::{
-    Delivery, Disconnect, DownlinkRefusal, Event, MqttDiagnostic, MqttFailure, Protocol, Reject,
-    RejectedPublish, SessionId,
+    BadPacket, Delivery, Disconnect, DownlinkRefusal, Event, MqttDiagnostic, MqttFailure, Protocol,
+    Reject, RejectedPublish, SessionId,
 };
 use rusthinq_broker::{Entry, Registry};
 use rusthinq_protocol::thinq1::{self, Action, Input};

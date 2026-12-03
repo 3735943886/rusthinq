@@ -1,9 +1,30 @@
 //! Bounded MQTT 3.1.1 device codec. Clean, local sessions; QoS 0/1/2 ingress.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    Malformed,
+    Malformed(Check),
     Exceeded,
     Unsupported,
+}
+/// The check a malformed packet failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// The remaining length does not end, or is longer than it needs to be.
+    LengthEncoding,
+    /// The bytes are not exactly one packet.
+    FrameLength,
+    /// A field runs past the packet's end.
+    Truncated,
+    Utf8,
+    ControlCharacter,
+    PacketId,
+    /// DUP on a QoS 0 PUBLISH.
+    Duplicate,
+    Topic,
+    Filter,
+    FilterQos,
+    NoFilters,
+    /// Bytes left after the last field.
+    Trailing,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Will {
@@ -53,7 +74,7 @@ pub fn length(bytes: &[u8], maximum: usize) -> Result<Option<usize>, Error> {
         length |= ((byte & 127) as usize) << (7 * index);
         if byte & 128 == 0 {
             if index > 0 && byte == 0 {
-                return Err(Error::Malformed);
+                return Err(Error::Malformed(Check::LengthEncoding));
             }
             let total = length + index + 2;
             if total > maximum {
@@ -62,12 +83,12 @@ pub fn length(bytes: &[u8], maximum: usize) -> Result<Option<usize>, Error> {
             return Ok(Some(total));
         }
     }
-    Err(Error::Malformed)
+    Err(Error::Malformed(Check::LengthEncoding))
 }
 struct Cursor<'a>(&'a [u8]);
 impl<'a> Cursor<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
-        let result = self.0.get(..n).ok_or(Error::Malformed)?;
+        let result = self.0.get(..n).ok_or(Error::Malformed(Check::Truncated))?;
         self.0 = &self.0[n..];
         Ok(result)
     }
@@ -84,19 +105,19 @@ impl<'a> Cursor<'a> {
         if n > 1024 {
             return Err(Error::Exceeded);
         }
-        let text = std::str::from_utf8(self.take(n)?).map_err(|_| Error::Malformed)?;
+        let text = std::str::from_utf8(self.take(n)?).map_err(|_| Error::Malformed(Check::Utf8))?;
         if text
             .chars()
             .any(|c| c == '\0' || c.is_control() || matches!(c as u32, 0xfffe | 0xffff))
         {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed(Check::ControlCharacter));
         }
         Ok(text.into())
     }
     fn id(&mut self) -> Result<u16, Error> {
         let id = self.number()?;
         if id == 0 {
-            Err(Error::Malformed)
+            Err(Error::Malformed(Check::PacketId))
         } else {
             Ok(id)
         }
@@ -104,12 +125,12 @@ impl<'a> Cursor<'a> {
 }
 pub fn decode(bytes: &[u8], maximum: usize) -> Result<Packet, Error> {
     if length(bytes, maximum)? != Some(bytes.len()) {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Check::FrameLength));
     }
     let header = bytes[1..]
         .iter()
         .position(|byte| byte & 128 == 0)
-        .ok_or(Error::Malformed)?
+        .ok_or(Error::Malformed(Check::FrameLength))?
         + 2;
     let mut body = Cursor(&bytes[header..]);
     let flags = bytes[0] & 15;
@@ -156,11 +177,11 @@ pub fn decode(bytes: &[u8], maximum: usize) -> Result<Packet, Error> {
                 return Err(Error::Unsupported);
             }
             if qos == 0 && flags & 8 != 0 {
-                return Err(Error::Malformed);
+                return Err(Error::Malformed(Check::Duplicate));
             }
             let topic = body.string()?;
             if topic.is_empty() || topic.contains(['+', '#']) {
-                return Err(Error::Malformed);
+                return Err(Error::Malformed(Check::Topic));
             }
             let id = if qos > 0 { Some(body.id()?) } else { None };
             let payload = body.0.to_vec();
@@ -182,15 +203,15 @@ pub fn decode(bytes: &[u8], maximum: usize) -> Result<Packet, Error> {
                 }
                 let filter = body.string()?;
                 if !valid_filter(&filter) {
-                    return Err(Error::Malformed);
+                    return Err(Error::Malformed(Check::Filter));
                 }
                 if kind == 8 && body.byte()? > 2 {
-                    return Err(Error::Malformed);
+                    return Err(Error::Malformed(Check::FilterQos));
                 }
                 filters.push(filter);
             }
             if filters.is_empty() {
-                return Err(Error::Malformed);
+                return Err(Error::Malformed(Check::NoFilters));
             }
             if kind == 8 {
                 Packet::Subscribe { id, filters }
@@ -204,7 +225,7 @@ pub fn decode(bytes: &[u8], maximum: usize) -> Result<Packet, Error> {
         _ => return Err(Error::Unsupported),
     };
     if !body.0.is_empty() {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Check::Trailing));
     }
     Ok(packet)
 }
@@ -262,7 +283,7 @@ pub fn frame(first: u8, body: &[u8], maximum: usize) -> Result<Vec<u8>, Error> {
 }
 pub fn publish(topic: &str, payload: &[u8], maximum: usize) -> Result<Vec<u8>, Error> {
     if topic.is_empty() || topic.len() > 1024 || topic.contains(['+', '#', '\0']) {
-        return Err(Error::Malformed);
+        return Err(Error::Malformed(Check::Topic));
     }
     let mut body = (topic.len() as u16).to_be_bytes().to_vec();
     body.extend_from_slice(topic.as_bytes());

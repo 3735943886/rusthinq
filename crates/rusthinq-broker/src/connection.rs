@@ -16,8 +16,8 @@
 //!
 //! `now` is the time since the connection started, on the host's monotonic clock.
 use crate::{
-    Delivery, Disconnect, DownlinkRefusal, Entry, Event, MqttDiagnostic, MqttFailure, Protocol,
-    Registry, RejectedPublish, SessionId,
+    BadPacket, Delivery, Disconnect, DownlinkRefusal, Entry, Event, MqttDiagnostic, MqttFailure,
+    Protocol, Registry, RejectedPublish, SessionId,
 };
 use base64::Engine as _;
 use rusthinq_protocol::{
@@ -188,6 +188,9 @@ pub struct Connection {
     will: Option<Will>,
     clean_disconnect: bool,
     rejected: Option<RejectedPublish>,
+    bad_packet: Option<BadPacket>,
+    decoded: u64,
+    previous: Option<(u8, usize)>,
     ignored: IgnoredPublishes,
     refused: DownlinkRefusals,
     idle: Duration,
@@ -217,6 +220,9 @@ impl Connection {
             will: None,
             clean_disconnect: false,
             rejected: None,
+            bad_packet: None,
+            decoded: 0,
+            previous: None,
             ignored: IgnoredPublishes::default(),
             refused: DownlinkRefusals::default(),
             filters: Vec::new(),
@@ -321,6 +327,28 @@ impl Connection {
         }
     }
 
+    /// Keeps what the packet looked like for [`MqttDiagnostic::Closed`].
+    fn malformed(
+        &mut self,
+        error: mqtt::Error,
+        bytes: &[u8],
+        length: Option<usize>,
+        buffered: usize,
+    ) -> Disconnect {
+        self.bad_packet = Some(BadPacket {
+            head: bytes
+                .iter()
+                .take(BadPacket::HEAD)
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            length,
+            buffered,
+            decoded: self.decoded,
+            previous: self.previous,
+        });
+        Disconnect::Mqtt(MqttFailure::Malformed(error))
+    }
+
     /// The next batch: queued work first, then the next complete buffered packet. `None`
     /// when there is nothing to do until the next input.
     pub fn poll<H: Clone>(
@@ -341,20 +369,22 @@ impl Connection {
             Ok(Some(length)) if length <= self.buffer.len() => length,
             Ok(_) => return None,
             Err(error) => {
-                return Some(vec![Action::Close(Disconnect::Mqtt(
-                    MqttFailure::Malformed(error),
-                ))]);
+                let buffer = std::mem::take(&mut self.buffer);
+                let bad = self.malformed(error, &buffer, None, buffer.len());
+                self.buffer = buffer;
+                return Some(vec![Action::Close(bad)]);
             }
         };
         let frame: Vec<u8> = self.buffer.drain(..length).collect();
         let packet = match mqtt::decode(&frame, maximum) {
             Ok(packet) => packet,
             Err(error) => {
-                return Some(vec![Action::Close(Disconnect::Mqtt(
-                    MqttFailure::Malformed(error),
-                ))]);
+                let bad = self.malformed(error, &frame, Some(length), self.buffer.len());
+                return Some(vec![Action::Close(bad)]);
             }
         };
+        self.decoded = self.decoded.saturating_add(1);
+        self.previous = Some((frame[0], length));
         Some(self.packet(packet, registry, now))
     }
 
@@ -953,6 +983,7 @@ impl Connection {
             ready: self.ready,
             reason: reason.clone(),
             rejected: self.rejected.take(),
+            bad_packet: self.bad_packet.take(),
             ignored_publishes: self.ignored.count,
         }));
         if let Some(down) = registry.finish(self.id.as_ref(), self.generation) {

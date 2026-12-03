@@ -62,6 +62,7 @@ pub enum MqttDiagnostic {
         ready: bool,
         reason: Disconnect,
         rejected: Option<RejectedPublish>,
+        bad_packet: Option<BadPacket>,
         ignored_publishes: u64,
     },
     /// What the device asked to receive. A write to an unmatched topic cannot reach it.
@@ -105,6 +106,24 @@ pub struct RejectedPublish {
     pub cmd: Option<String>,
     pub keys: Option<Vec<String>>,
     pub payload_len: usize,
+}
+/// What an undecodable packet looked like, for `MqttFailure::Malformed`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BadPacket {
+    /// Its first bytes in hex, at most [`BadPacket::HEAD`]: enough for the fixed header and the
+    /// start of the body. Past a framing error these can be bytes of a payload.
+    pub head: String,
+    /// Its length, or `None` if the fixed header did not give a usable one.
+    pub length: Option<usize>,
+    /// Bytes received after it, or everything buffered if it has no length.
+    pub buffered: usize,
+    /// Packets decoded before it on the connection.
+    pub decoded: u64,
+    /// First byte (type and flags) and length of the packet before it.
+    pub previous: Option<(u8, usize)>,
+}
+impl BadPacket {
+    pub const HEAD: usize = 16;
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Disconnect {
