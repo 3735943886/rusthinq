@@ -162,6 +162,7 @@ pub fn mqtt_diagnostic(diagnostic: &MqttDiagnostic) {
             ready,
             reason,
             rejected,
+            bad_packet,
             ignored_publishes,
         } => {
             if matches!(reason, Disconnect::Eof | Disconnect::Closed) {
@@ -178,6 +179,7 @@ pub fn mqtt_diagnostic(diagnostic: &MqttDiagnostic) {
                 tracing::warn!(
                     ?reason,
                     ?rejected,
+                    ?bad_packet,
                     ?client,
                     generation,
                     ready,
@@ -256,6 +258,7 @@ mod tests {
                 ready: true,
                 reason: Disconnect::Mqtt(rusthinq_server::MqttFailure::UnsubscribedTopic),
                 rejected: None,
+                bad_packet: None,
                 ignored_publishes: 3,
             });
             mqtt_diagnostic(&MqttDiagnostic::PublishIgnored {

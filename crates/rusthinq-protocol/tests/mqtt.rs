@@ -54,9 +54,12 @@ fn bounded_framing_and_packet_validation() {
     );
     assert_eq!(
         mqtt::length(&[0x30, 0xff, 0xff, 0xff, 0xff], 1024),
-        Err(Error::Malformed)
+        Err(Error::Malformed(mqtt::Check::LengthEncoding))
     );
-    assert_eq!(mqtt::length(&[0x30, 0x80, 0], 1024), Err(Error::Malformed));
+    assert_eq!(
+        mqtt::length(&[0x30, 0x80, 0], 1024),
+        Err(Error::Malformed(mqtt::Check::LengthEncoding))
+    );
     assert_eq!(
         mqtt::length(&[0x30, 0xff, 0x7f], 1024),
         Err(Error::Exceeded)
@@ -118,11 +121,11 @@ fn qos1_duplicate_flags_and_packet_identifiers_are_validated() {
     zero_id[4] = 0;
     assert_eq!(
         mqtt::decode(&mqtt::frame(0x3a, &zero_id, 1024).unwrap(), 1024),
-        Err(Error::Malformed)
+        Err(Error::Malformed(mqtt::Check::PacketId))
     );
     assert_eq!(
         mqtt::decode(&mqtt::frame(0x38, &[0, 1, b't', b'x'], 1024).unwrap(), 1024),
-        Err(Error::Malformed)
+        Err(Error::Malformed(mqtt::Check::Duplicate))
     );
 }
 
