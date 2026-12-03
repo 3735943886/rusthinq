@@ -126,12 +126,11 @@ cargo build --release -p rusthinq-app --bin rusthinq
 cargo run --release -p rusthinq-app --bin rusthinq -- ./config.toml
 ```
 
-A local configuration example:
+A configuration example for ThinQ2 appliances:
 
 ```toml
-thinq1_bind = "127.0.0.1:5502"
-mqtt_bind = "127.0.0.1:8883"
-https_bind = "127.0.0.1:8443"
+mqtt_bind = "0.0.0.0:8883"
+https_bind = "0.0.0.0:8443"
 hostname = "local.example"
 ca_certificate = "ca.pem"
 ca_key = "ca-key.pem"
@@ -144,10 +143,10 @@ gui = true
 ```
 
 Prepare an existing valid CA and its private key before starting. Paths are
-relative to the configuration file, and parent directories must exist. This
-loopback example is for local use; connecting appliances also requires reachable
-listeners and device hostname routing. Follow the [runtime guide](docs/0.2-runtime.md#runtime)
-for endpoint configuration.
+relative to the configuration file, and parent directories must exist. The device
+ports listen on every interface; the dashboard accepts local connections only.
+Connecting appliances also requires device hostname routing. Follow the
+[runtime guide](docs/0.2-runtime.md#runtime) for endpoint configuration.
 
 Open `http://127.0.0.1:44401/` for the dashboard. Its Devices, LG cloud, Activity
 and System views share the management API. The [dashboard guide](docs/0.2-dashboard.md)
