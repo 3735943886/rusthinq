@@ -33,6 +33,8 @@ export declare class ApplianceBroker {
   close(session: Session): void;
   destroy(conn: number): void;
   stop(): void;
+  /** After a trap: drop every connection without asking the engine. */
+  abandon(): void;
   readonly size: number;
   sessions(): Session[];
 }

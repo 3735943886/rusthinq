@@ -1,0 +1,132 @@
+{
+  "about": "What every host of rusthinq-runtime must do. Run by rusthinq-app/tests/host_conformance.rs (the daemon's host) and rusthinq-wasm/js/conformance.test.mjs. Steps: `connect`: provision a device as a named connection; `disconnect`: close it and wait until its session is gone; `packet`, `command`, `forget`; `source`: replace the driver; `reload`; `break_store`: writes fail from now on; `restart`: stop, then open again from what was stored; `stop`. `result` (default ok) is how a request ends. `expect`: exactly the next entries of the trace, in order. `quiet`: nothing more within that many ms. Nothing follows the last step. A trace entry is a lifecycle event or a driver's publication. Between steps nothing else happens, so a host that needs unrelated activity to make progress fails.",
+  "grace_ms": 300,
+  "driver": "fn start(ctx) { ctx.publish(\"init\"); ctx.send_clip(\"hello\", 1, \"{}\"); } fn on_data(ctx, bytes) { ctx.publish(\"data \" + hex_encode(bytes)); } fn on_set_property(ctx, prop, value) { ctx.publish(\"command \" + prop + \"=\" + value); if prop == \"later\" { ctx.set_timer(\"t\", 50); } } fn on_timer(ctx, name) { ctx.publish(\"timer \" + name); } fn on_drop(ctx) { ctx.publish(\"gone\"); }",
+  "scenarios": [
+    {
+      "name": "data, command and timer",
+      "steps": [
+        { "connect": "a", "device": "d", "expect": ["online d", "publish d init"] },
+        { "packet": "a", "data": "AA01", "expect": ["publish d data aa01"] },
+        { "command": "d", "prop": "power", "value": "on", "expect": ["publish d command power=on"] },
+        { "command": "d", "prop": "later", "value": "1", "expect": ["publish d command later=1", "publish d timer t"] },
+        { "command": "other", "prop": "power", "value": "on", "result": "error" },
+        { "stop": true, "expect": ["publish d gone"] }
+      ]
+    },
+    {
+      "name": "a reconnect within grace is not reported",
+      "steps": [
+        { "connect": "a", "device": "d", "expect": ["online d", "publish d init"] },
+        { "disconnect": "a", "device": "d" },
+        { "connect": "b", "device": "d", "expect": ["publish d init"] },
+        { "quiet": 500 },
+        { "stop": true, "expect": ["publish d gone"] }
+      ]
+    },
+    {
+      "name": "staying away past grace",
+      "steps": [
+        { "connect": "a", "device": "d", "expect": ["online d", "publish d init"] },
+        { "disconnect": "a", "device": "d", "expect": ["offline d", "publish d gone"] },
+        { "command": "d", "prop": "power", "value": "on", "result": "error" },
+        { "connect": "b", "device": "d", "expect": ["online d", "publish d init"] },
+        { "stop": true, "expect": ["publish d gone"] }
+      ]
+    },
+    {
+      "name": "a newer connection replaces the older one",
+      "steps": [
+        { "connect": "a", "device": "d", "expect": ["online d", "publish d init"] },
+        { "connect": "b", "device": "d", "expect": ["publish d init"] },
+        { "packet": "b", "data": "BB", "expect": ["publish d data bb"] },
+        { "quiet": 500 },
+        { "stop": true, "expect": ["publish d gone"] }
+      ]
+    },
+    {
+      "name": "forget a connected device",
+      "steps": [
+        { "connect": "a", "device": "d", "expect": ["online d", "publish d init"] },
+        { "forget": "d", "expect": ["offline d", "removed d"] },
+        { "quiet": 500 },
+        { "connect": "b", "device": "d", "expect": ["online d", "publish d init"] },
+        { "stop": true, "expect": ["publish d gone"] }
+      ]
+    },
+    {
+      "name": "forget within grace",
+      "steps": [
+        { "connect": "a", "device": "d", "expect": ["online d", "publish d init"] },
+        { "disconnect": "a", "device": "d" },
+        { "forget": "d", "expect": ["offline d", "removed d"] },
+        { "quiet": 500 },
+        { "stop": true }
+      ]
+    },
+    {
+      "name": "forget an offline device",
+      "steps": [
+        { "connect": "a", "device": "d", "expect": ["online d", "publish d init"] },
+        { "disconnect": "a", "device": "d", "expect": ["offline d", "publish d gone"] },
+        { "forget": "d", "expect": ["removed d"] },
+        { "forget": "d", "result": "error" },
+        { "stop": true }
+      ]
+    },
+    {
+      "name": "forget a device known from an earlier run",
+      "steps": [
+        { "connect": "a", "device": "d", "expect": ["online d", "publish d init"] },
+        { "restart": true, "expect": ["publish d gone"] },
+        { "quiet": 100 },
+        { "forget": "d", "expect": ["removed d"] },
+        { "restart": true },
+        { "forget": "d", "result": "error" },
+        { "stop": true }
+      ]
+    },
+    {
+      "name": "one device's removal leaves the other alone",
+      "steps": [
+        { "connect": "a", "device": "d", "expect": ["online d", "publish d init"] },
+        { "connect": "b", "device": "e", "expect": ["online e", "publish e init"] },
+        { "forget": "d", "expect": ["offline d", "removed d"] },
+        { "packet": "b", "data": "CC", "expect": ["publish e data cc"] },
+        { "stop": true, "expect": ["publish e gone"] }
+      ]
+    },
+    {
+      "name": "reload",
+      "steps": [
+        { "connect": "a", "device": "d", "expect": ["online d", "publish d init"] },
+        { "source": "fn start(ctx) { ctx.publish(\"again\"); } fn on_set_property(ctx, prop, value) { ctx.publish(\"new \" + prop); }" },
+        { "reload": "d", "expect": ["publish d again"] },
+        { "source": "fn broken(" },
+        { "reload": "d", "result": "error" },
+        { "command": "d", "prop": "power", "value": "on", "expect": ["publish d new power"] },
+        { "stop": true }
+      ]
+    },
+    {
+      "name": "a removal that cannot be stored",
+      "steps": [
+        { "connect": "a", "device": "d", "expect": ["online d", "publish d init"] },
+        { "quiet": 200 },
+        { "break_store": true },
+        { "forget": "d", "expect": ["offline d", "forget_failed d"] },
+        { "stop": true }
+      ]
+    },
+    {
+      "name": "requests after stop",
+      "steps": [
+        { "connect": "a", "device": "d", "expect": ["online d", "publish d init"] },
+        { "stop": true, "expect": ["publish d gone"] },
+        { "command": "d", "prop": "power", "value": "on", "result": "error" },
+        { "reload": "d", "result": "error" },
+        { "forget": "d", "result": "error" }
+      ]
+    }
+  ]
+}

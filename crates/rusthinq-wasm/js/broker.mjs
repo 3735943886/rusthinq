@@ -57,7 +57,13 @@ export class ApplianceBroker {
    * (stopped, too many connections, generations exhausted): the socket is then closed.
    */
   serve(socket) {
-    const opened = this.#engine.request({ op: 'conn_open' });
+    let opened;
+    try {
+      opened = this.#engine.request({ op: 'conn_open' });
+    } catch (error) {
+      // Called from a server's connection event: there is nobody to throw to.
+      opened = { error: { kind: String(error?.message ?? error) } };
+    }
     if (opened.error) {
       this.#onDiagnostic(`connection refused: ${opened.error.kind}`);
       socket.destroy();
@@ -70,12 +76,15 @@ export class ApplianceBroker {
     socket.on('data', (data) => {
       socket.pause();
       this.#enqueue(connection, async () => {
+        if (connection.ended) return;
         this.#engine.call('conn_feed', { conn, b64: Buffer.from(data).toString('base64') });
         await this.#drain(connection);
         if (!connection.ended) socket.resume();
       });
     });
-    socket.on('end', () => this.#enqueue(connection, () => this.#run(connection, this.#engine.call('conn_eof', { conn }))));
+    socket.on('end', () => this.#enqueue(connection, async () => {
+      if (!connection.ended) await this.#run(connection, this.#engine.call('conn_eof', { conn }));
+    }));
     socket.on('error', () => this.#enqueue(connection, () => this.#finish(connection, 'io')));
     socket.on('close', () => this.#enqueue(connection, () => this.#finish(connection, 'closed')));
     return conn;
@@ -127,6 +136,18 @@ export class ApplianceBroker {
     for (const conn of conns) this.#connections.get(conn)?.socket.destroy();
   }
 
+  /** The engine trapped: drop every connection without asking it. */
+  abandon() {
+    for (const connection of this.#connections.values()) {
+      connection.ended = true;
+      clearTimeout(connection.timer);
+      connection.socket.destroy();
+    }
+    this.#connections.clear();
+    for (const resolve of this.#receipts.values()) resolve('unknown');
+    this.#receipts.clear();
+  }
+
   /** Connections that have not ended. */
   get size() {
     return this.#connections.size;
@@ -142,7 +163,7 @@ export class ApplianceBroker {
 
   #enqueue(connection, task) {
     connection.chain = connection.chain.then(task).catch((error) => {
-      // A trap poisons the engine; the caller sees it through the loader on its next call.
+      // A trap poisons the engine; the owner sees it through `engine.onTrap`.
       this.#onDiagnostic(`rusthinq-wasm broker task failed: ${error?.message ?? error}`);
       connection.socket.destroy();
     });

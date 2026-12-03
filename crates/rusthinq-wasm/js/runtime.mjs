@@ -9,8 +9,8 @@
 // and resolve only once they are durable: nothing is admitted before the first save. The
 // bytes name devices and models, so they must not be served publicly (on Homey, /userdata is).
 //
-// After a trap (`onTrap`) the instance is gone: open a new engine from the last saved bytes.
-// `on_drop` did not run then, so mark the devices unavailable yourself.
+// After a trap (`onTrap`) the instance is gone and every connection was dropped: open a new
+// engine from the last saved bytes. `on_drop` did not run then, so mark the devices unavailable yourself.
 import { ApplianceBroker, systemClock } from './broker.mjs';
 import { RusthinqError } from './rusthinq-wasm.mjs';
 
@@ -64,6 +64,8 @@ export class RuntimeHost {
       clock: this.#options.clock ?? systemClock,
       writeTimeoutMs: this.#options.writeTimeoutMs,
     });
+    // Whichever op trapped, the broker's included.
+    engine.onTrap((trap) => this.#trap(trap));
   }
 
   /** Take over an accepted (TLS) socket; null when admission failed. */
@@ -140,18 +142,20 @@ export class RuntimeHost {
   }
 
   #trap(error) {
-    if (this.#trapped) return;
+    if (this.#trapped || this.#closed) return;
     this.#trapped = error;
     clearTimeout(this.#timer);
     clearImmediate(this.#scheduled);
     for (const { reject } of this.#requests.values()) reject(error);
     this.#requests.clear();
     this.#onStopped?.reject(error);
-    this.#options.onTrap(error);
+    this.#broker.abandon();
+    this.#guard(() => this.#options.onTrap(error));
   }
 
   #request(op, fields) {
     if (this.#trapped) return Promise.reject(this.#trapped);
+    if (this.#closed) return Promise.reject(new RusthinqError('stopped', 'stopped'));
     const request = ++this.#nextRequest;
     return new Promise((resolve, reject) => {
       this.#requests.set(request, { resolve, reject });

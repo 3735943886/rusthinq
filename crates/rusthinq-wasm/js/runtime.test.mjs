@@ -3,84 +3,15 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import net from 'node:net';
-import { afterEach, test } from 'node:test';
+import { test } from 'node:test';
+import { Appliance, open, packet, provision, waitFor } from './appliance.test-util.mjs';
 import { RuntimeHost } from './runtime.mjs';
-import { RusthinqError, RusthinqWasm } from './rusthinq-wasm.mjs';
+import { RusthinqError, RusthinqTrap, RusthinqWasm } from './rusthinq-wasm.mjs';
 
 const wasmPath = process.env.RUSTHINQ_WASM;
 const module = wasmPath ? new WebAssembly.Module(readFileSync(wasmPath)) : null;
 const options = { skip: !module && 'RUSTHINQ_WASM not set' };
 const fixedClock = () => ({ mid: 123456, calendar: [26, 9, 1, 5, 6, 7, 4] });
-
-function frame(first, body) {
-  const length = [];
-  let n = body.length;
-  do {
-    let byte = n % 128;
-    n = Math.floor(n / 128);
-    if (n > 0) byte |= 0x80;
-    length.push(byte);
-  } while (n > 0);
-  return Buffer.concat([Buffer.from([first, ...length]), Buffer.from(body)]);
-}
-const string = (text) => {
-  const bytes = Buffer.from(text);
-  return Buffer.concat([Buffer.from([bytes.length >> 8, bytes.length & 255]), bytes]);
-};
-const connect = (client, keepAlive = 60) => frame(0x10, Buffer.concat([
-  Buffer.from([0, 4, 0x4d, 0x51, 0x54, 0x54, 4, 2, keepAlive >> 8, keepAlive & 255]), string(client),
-]));
-const subscribe = (id, filter) => frame(0x82, Buffer.concat([Buffer.from([id >> 8, id & 255]), string(filter), Buffer.from([0])]));
-const publish = (topic, payload) => frame(0x30, Buffer.concat([string(topic), Buffer.from(JSON.stringify(payload))]));
-
-const open = [];
-afterEach(() => {
-  for (const handle of open.splice(0)) handle.destroy?.() ?? handle.close?.();
-});
-
-/** An appliance: writes frames, reads packets in order. */
-class Appliance {
-  constructor(port) {
-    this.socket = net.connect(port, '127.0.0.1');
-    open.push(this.socket);
-    this.buffer = Buffer.alloc(0);
-    this.waiting = [];
-    this.packets = [];
-    this.closed = new Promise((resolve) => this.socket.on('close', resolve));
-    this.socket.on('data', (data) => {
-      this.buffer = Buffer.concat([this.buffer, data]);
-      for (;;) {
-        let length = 0, multiplier = 1, index = 1;
-        for (; index < this.buffer.length; index += 1) {
-          length += (this.buffer[index] & 127) * multiplier;
-          multiplier *= 128;
-          if (!(this.buffer[index] & 128)) break;
-        }
-        if (index >= this.buffer.length || this.buffer.length < index + 1 + length) return;
-        const packet = { first: this.buffer[0], body: this.buffer.subarray(index + 1, index + 1 + length) };
-        this.buffer = this.buffer.subarray(index + 1 + length);
-        const waiter = this.waiting.shift();
-        if (waiter) waiter(packet); else this.packets.push(packet);
-      }
-    });
-  }
-  send(bytes) { this.socket.write(bytes); }
-  next() {
-    const packet = this.packets.shift();
-    if (packet) return Promise.resolve(packet);
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('no packet')), 3000);
-      this.waiting.push((value) => { clearTimeout(timer); resolve(value); });
-    });
-  }
-  async nextPublish() {
-    const { first, body } = await this.next();
-    assert.equal(first >> 4, 3, 'a PUBLISH');
-    const topicLength = body.readUInt16BE(0);
-    return { topic: body.subarray(2, 2 + topicLength).toString(), payload: JSON.parse(body.subarray(2 + topicLength).toString()) };
-  }
-}
-
 
 const driver = `
 fn start(ctx) { ctx.publish("init"); ctx.send_clip("hello", 1, "{}"); }
@@ -89,14 +20,12 @@ fn on_set_property(ctx, prop, value) { ctx.publish("command " + prop + "=" + val
 fn on_timer(ctx, name) { ctx.publish("timer " + name); }
 fn on_drop(ctx) { ctx.publish("gone"); }
 `;
-const waitFor = async (check, what = 'condition') => {
-  for (let i = 0; i < 300 && !check(); i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.ok(check(), `${what} not reached`);
-};
 
-async function setup({ stored = null, save, settings = {}, source = driver } = {}) {
-  const engine = await RusthinqWasm.load(module);
+async function setup({ stored = null, save, settings = {}, source = driver, trapping = false, broker = {}, onTrap } = {}) {
+  const trap = { op: null };
+  const engine = trapping ? await trappingEngine(trap) : await RusthinqWasm.load(module);
   engine.sources({ drivers: { MODEL: source }, modules: {} });
+  engine.call('broker_configure', broker);
   const state = { bytes: stored, saves: 0 };
   const publications = [];
   const events = [];
@@ -106,26 +35,14 @@ async function setup({ stored = null, save, settings = {}, source = driver } = {
     onPublish: ({ payload, retired }) => publications.push(retired ? `${payload} (retired)` : payload),
     onEvent: (event) => events.push(event),
     clock: fixedClock,
+    ...(onTrap && { onTrap }),
     settings: { grace_ms: 100, ...settings },
   });
   const server = net.createServer((socket) => host.serve(socket));
   open.push({ close: () => server.close() });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return { engine, host, state, publications, events, server, port: server.address().port };
+  return { engine, trap, host, state, publications, events, server, port: server.address().port };
 }
-async function provision(port, did) {
-  const appliance = new Appliance(port);
-  appliance.send(connect('x'));
-  await appliance.next();
-  appliance.send(subscribe(1, `lime/devices/${did}`));
-  await appliance.next();
-  appliance.send(publish(`clip/provisioning/devices/${did}`, { did, cmd: 'deploy', kind: 'MODEL', data: {} }));
-  assert.equal((await appliance.nextPublish()).payload.cmd, 'completeProvisioning');
-  appliance.send(publish(`clip/message/devices/${did}`, { did, cmd: 'completeProvisioning_ack' }));
-  return appliance;
-}
-const packet = (did, data) => publish(`clip/message/devices/${did}`, { did, cmd: 'device_packet', type: 2, data });
-
 test('an appliance gets its driver, sends data, takes a command and fires a timer', options, async () => {
   const { host, state, publications, events, port } = await setup();
   const appliance = await provision(port, 'd');
@@ -225,3 +142,111 @@ test('several appliances are served while drivers run', options, async () => {
   await waitFor(() => publications.filter((text) => text.startsWith('data')).length === 50, 'fifty packets');
   await host.stop();
 });
+
+test('forgetting an offline device ends without other activity', options, async () => {
+  const { host, events, port } = await setup();
+  const appliance = await provision(port, 'd');
+  await waitFor(() => host.devices()[0]?.driver, 'driver');
+  appliance.socket.destroy();
+  await waitFor(() => events.some((event) => event.type === 'offline'), 'offline');
+  await host.forget('d');
+  await waitFor(() => events.some((event) => event.type === 'removed'), 'removed');
+  assert.deepEqual(host.devices(), []);
+  await host.stop();
+});
+
+test('requests after stop reject, and a connection is refused', options, async () => {
+  const { host, publications, port } = await setup();
+  await provision(port, 'd');
+  await waitFor(() => publications.includes('init'));
+  const stopping = host.stop();
+  const during = host.command('d', 'power', 1).then(() => 'done', () => 'rejected');
+  await stopping;
+  assert.ok(await settles(during));
+  for (const request of [() => host.command('d', 'power', 1), () => host.reload('d'), () => host.forget('d')]) {
+    const error = await settles(request().then(() => null, (error) => error));
+    assert.ok(error instanceof RusthinqError && error.kind === 'stopped', String(error));
+  }
+  const late = new Appliance(port);
+  assert.ok(await settles(late.closed.then(() => true)), 'closed');
+  await settles(host.stop().then(() => true));
+});
+
+/** A promise that never settles fails the test instead of hanging it. */
+async function settles(promise) {
+  let timer;
+  const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('never settled')), 3000); });
+  try {
+    return await Promise.race([promise, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Every op the host can trap in: the trap reaches onTrap once, whoever made the call.
+const triggers = {
+  conn_open: ({ port }) => { new Appliance(port); },
+  conn_feed: ({ appliance }) => appliance.send(packet('d', 'AA')),
+  conn_poll: ({ appliance }) => appliance.send(packet('d', 'AA')),
+  conn_eof: ({ appliance }) => appliance.socket.end(),
+  conn_finish: ({ appliance }) => appliance.socket.resetAndDestroy(),
+  conn_tick: ({ port }) => { new Appliance(port); }, // no CONNECT within the idle time
+  conn_command: ({ host }) => host.command('d', 'clip', 1),
+  route: ({ host }) => host.command('d', 'clip', 1),
+  runtime_step: ({ appliance }) => appliance.send(packet('d', 'AA')),
+  runtime_command: ({ host }) => host.command('d', 'power', 1),
+  runtime_reload: ({ host }) => host.reload('d'),
+  runtime_forget: ({ host }) => host.forget('d'),
+  runtime_delivered: ({ host }) => host.command('d', 'clip', 1),
+  runtime_stored: ({ host }) => host.forget('d'),
+  runtime_devices: ({ host }) => host.devices(),
+  sessions: ({ host }) => host.sessions(),
+  broker_stop: ({ host }) => host.stop(),
+  runtime_stop: ({ host }) => host.stop(),
+};
+for (const [op, trigger] of Object.entries(triggers)) {
+  test(`a trap in ${op} ends the host`, options, async () => {
+    const traps = [];
+    const rig = await setup({
+      trapping: true,
+      broker: op === 'conn_tick' ? { idle_timeout_ms: 1000 } : {},
+      onTrap: (error) => { traps.push(error); throw new Error('consumer'); },
+      source: driver.replace('(ctx, prop, value) {', '(ctx, prop, value) { if prop == "clip" { ctx.send_clip("hello", 1, "{}"); }'),
+    });
+    const { host, port, trap } = rig;
+    const appliance = await provision(port, 'd');
+    const idle = await provision(port, 'idle');
+    await waitFor(() => rig.publications.filter((text) => text === 'init').length === 2, 'drivers');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    trap.op = op;
+    let outcome;
+    try {
+      outcome = trigger({ ...rig, appliance });
+    } catch (error) {
+      outcome = Promise.reject(error);
+    }
+    // Admitted requests may have resolved before the trap; none may stay pending.
+    await settles(Promise.resolve(outcome).then(() => null, () => null));
+    await waitFor(() => traps.length > 0, 'onTrap');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(traps.length, 1);
+    assert.ok(traps[0] instanceof RusthinqTrap);
+    assert.ok(await settles(idle.closed.then(() => true)), 'the other appliance is disconnected');
+    await assert.rejects(settles(host.command('d', 'power', 1)), RusthinqTrap);
+    await assert.rejects(settles(host.stop()), RusthinqTrap);
+    const late = new Appliance(port);
+    assert.ok(await settles(late.closed.then(() => true)), 'a later connection is refused, not thrown');
+  });
+}
+
+/** An engine over the real module whose `trap.op` request traps. */
+async function trappingEngine(trap) {
+  const instance = await WebAssembly.instantiate(module, {});
+  const { exports } = instance;
+  const rq_call = (ptr, len) => {
+    const { op } = JSON.parse(Buffer.from(exports.memory.buffer, ptr, len).toString());
+    if (op === trap.op) throw new WebAssembly.RuntimeError('unreachable');
+    return exports.rq_call(ptr, len);
+  };
+  return new RusthinqWasm({ exports: { ...exports, rq_call } });
+}

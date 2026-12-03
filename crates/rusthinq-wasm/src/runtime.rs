@@ -447,13 +447,22 @@ fn number(request: &Map<String, Value>, name: &str, default: u64) -> Result<u64,
         Ok(default)
     }
 }
+/// The connection of this session's generation is gone.
+fn ended(broker: &Broker, generation: u64) -> bool {
+    broker
+        .existing()
+        .is_none_or(|registry| !registry.is_active(generation))
+}
 impl Open {
     fn input(&mut self, broker: &mut Broker, input: Input, now: Now) {
         let Open { core, host: state } = self;
         core.input(&mut Access { state, broker }, input, now);
     }
     fn reply(&mut self, broker: &Broker) -> Value {
-        let pending = broker.pending() || !self.host.jobs.is_empty();
+        // A session without a connection has ended already: nothing else will bring a step.
+        let pending = broker.pending()
+            || !self.host.jobs.is_empty()
+            || self.host.closing.iter().any(|(id, _)| ended(broker, *id));
         json!({
             "out": std::mem::take(&mut self.host.out),
             "more": pending,
@@ -470,14 +479,9 @@ impl Open {
         if lost > 0 {
             self.input(broker, Input::Lost(lost), now);
         }
-        let ended = |generation| {
-            broker
-                .existing()
-                .is_none_or(|registry| !registry.is_active(generation))
-        };
         let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.host.closing)
             .into_iter()
-            .partition(|(generation, _)| ended(*generation));
+            .partition(|(generation, _)| ended(broker, *generation));
         self.host.closing = waiting;
         for (_, step) in done {
             let result = Ok(());

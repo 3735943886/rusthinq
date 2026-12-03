@@ -30,7 +30,7 @@ const { outputs, error } = engine.invoke({ id: 'dev1', generation, function: '__
 - **A Rust panic traps the instance.** Panics abort on this target, so the native engine's
   `catch_unwind` cannot contain them. The loader turns a trap into `RusthinqTrap`, with the
   panic message, and refuses every later call. Discard the instance and prepare the devices
-  again in a new one. Script errors are ordinary results and do not trap.
+  again in a new one; `engine.onTrap` tells whoever owns it. Script errors are ordinary results and do not trap.
 - **Appliance connections.** `js/broker.mjs` serves ThinQ2 appliances from Node sockets through
   the broker core: `broker.serve(socket)` for each accepted (TLS) socket, `broker.send(session,
   payload)` for commands, events through `onEvent`. TLS, listening and ports stay with the
@@ -46,4 +46,7 @@ const { outputs, error } = engine.invoke({ id: 'dev1', generation, function: '__
 - `examples/jsonl.rs` runs the same request handling natively. `js/test.mjs` checks that
   wasm and native answer identically, over every driver when `RUSTHINQ_SCRIPTS_CHECKOUT` is
   set. `js/broker.test.mjs` runs simulated appliances over real TCP sockets through the wasm
-  broker, and `js/runtime.test.mjs` with drivers on top. `scripts/check-0.2.sh` runs all three.
+  broker, and `js/runtime.test.mjs` with drivers on top. `js/conformance.test.mjs`
+  runs the scenarios of `rusthinq-runtime/tests/host-scenarios.json`, which the daemon's host
+  runs too (`rusthinq-app/tests/host_conformance.rs`): a behaviour both hosts must have belongs
+  there. `scripts/check-0.2.sh` runs them all.
