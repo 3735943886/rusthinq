@@ -26,6 +26,7 @@ const decoder = new TextDecoder();
 export class RusthinqWasm {
   #exports;
   #trapped = null;
+  #trapListeners = [];
 
   /** @param {BufferSource | WebAssembly.Module} wasm */
   static async load(wasm) {
@@ -65,6 +66,7 @@ export class RusthinqWasm {
         // The message is diagnostics only.
       }
       this.#trapped = new RusthinqTrap(error, panic);
+      for (const listener of this.#trapListeners) listener(this.#trapped);
       throw this.#trapped;
     } finally {
       if (!this.#trapped) e.rq_free(ptr, bytes.length);
@@ -78,6 +80,8 @@ export class RusthinqWasm {
     return response;
   }
 
+  /** Called once with the RusthinqTrap, before the trapping call throws it. Must not throw. */
+  onTrap(listener) { this.#trapListeners.push(listener); }
   get trapped() { return this.#trapped; }
   abi() { return this.call('abi'); }
   configure(settings) { return this.call('configure', settings); }

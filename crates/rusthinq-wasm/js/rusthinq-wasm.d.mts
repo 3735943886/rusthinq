@@ -73,6 +73,8 @@ export declare class RusthinqWasm {
   constructor(instance: WebAssembly.Instance);
   /** Set once the module trapped; every later call throws it. */
   readonly trapped: RusthinqTrap | null;
+  /** Called once, before the trapping call throws. Must not throw. */
+  onTrap(listener: (trap: RusthinqTrap) => void): void;
   request(request: { op: string; [key: string]: unknown }): any;
   call(op: string, args?: Record<string, unknown>): any;
   abi(): { abi: number; version: string };
