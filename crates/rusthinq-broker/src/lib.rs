@@ -110,8 +110,8 @@ pub struct RejectedPublish {
 /// What an undecodable packet looked like, for `MqttFailure::Malformed`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BadPacket {
-    /// Its first bytes in hex, at most [`BadPacket::HEAD`]: enough for the fixed header and the
-    /// start of the body. Past a framing error these can be bytes of a payload.
+    /// Its first bytes in hex, at most [`BadPacket::HEAD`]. Past a framing error these can be
+    /// bytes of a payload, so there are no more of them than the check needs.
     pub head: String,
     /// Its length, or `None` if the fixed header did not give a usable one.
     pub length: Option<usize>,
@@ -123,7 +123,8 @@ pub struct BadPacket {
     pub previous: Option<(u8, usize)>,
 }
 impl BadPacket {
-    pub const HEAD: usize = 16;
+    /// The longest MQTT fixed header.
+    pub const HEAD: usize = 5;
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Disconnect {
