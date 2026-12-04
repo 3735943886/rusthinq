@@ -16,6 +16,7 @@ rusthinq-protocol = { path = "../rusthinq-protocol" }
 rusthinq-broker = { path = "../rusthinq-broker" }
 rusthinq-lifecycle = { path = "../rusthinq-lifecycle" }
 rusthinq-runtime = { path = "../rusthinq-runtime", features = ["scripting"] }
+rusthinq-certificates = { path = "../rusthinq-certificates" }
 base64 = "0.23"
 serde_json.workspace = true
 

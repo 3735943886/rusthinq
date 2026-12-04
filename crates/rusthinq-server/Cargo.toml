@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 rusthinq-protocol = { path = "../rusthinq-protocol" }
 rusthinq-broker = { path = "../rusthinq-broker" }
+rusthinq-certificates = { path = "../rusthinq-certificates" }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util"] }
 openssl = "0.10"

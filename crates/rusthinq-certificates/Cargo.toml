@@ -1,0 +1,11 @@
+[package]
+name = "rusthinq-certificates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sans-IO certificates: the host makes keys, random numbers and signatures"
+
+[dependencies]
+rusthinq-protocol = { path = "../rusthinq-protocol" }
+x509-cert = { version = "0.2", default-features = false, features = ["pem"] }
+sha1 = { version = "0.10", default-features = false }

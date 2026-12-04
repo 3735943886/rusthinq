@@ -43,6 +43,10 @@ const { outputs, error } = engine.invoke({ id: 'dev1', generation, function: '__
   save. Publications are the driver's own text: their meaning (IL, retained values, entity
   cleanup) is the consumer's. ThinQ1, provisioning a new appliance (HTTPS) and the LG bridge
   are not offered. Types are in `js/runtime.d.mts`.
+- **Certificates.** `js/authority.mjs` is the CA appliances trust: `Authority.generate` or
+  `Authority.load`, `tlsOptions(authority, hostname)` for a TLS server that answers any requested
+  name as the daemon does, `authority.sign(csr)` for appliance certificates. The module builds the
+  certificates (the bytes are the daemon's); Node makes keys and signatures, so no key enters it.
 - `examples/jsonl.rs` runs the same request handling natively. `js/test.mjs` checks that
   wasm and native answer identically, over every driver when `RUSTHINQ_SCRIPTS_CHECKOUT` is
   set. `js/broker.test.mjs` runs simulated appliances over real TCP sockets through the wasm
