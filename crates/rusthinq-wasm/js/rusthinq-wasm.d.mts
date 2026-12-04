@@ -4,7 +4,7 @@ export type ErrorKind =
   | 'invalid_request' | 'invalid_config' | 'unknown_device' | 'sources' | 'input_exceeded'
   | 'unknown_connection' | 'stale_session' | 'wrong_transport' | 'payload_exceeded' | 'invalid_json'
   | 'busy' | 'stopped' | 'worker' | 'compile' | 'execution' | 'faulted' | 'stale'
-  | 'generation_exhausted';
+  | 'generation_exhausted' | 'certificate';
 
 export interface EngineError { kind: ErrorKind; message: string | null }
 

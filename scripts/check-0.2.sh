@@ -19,6 +19,7 @@ cargo clippy -p rusthinq-runtime --all-targets -j 2 -- -D warnings
 for wasm_target in wasm32-unknown-unknown wasm32-wasip1; do
     if rustup target list --installed 2>/dev/null | grep -qx "$wasm_target"; then
         cargo check -p rusthinq-scripting --no-default-features --target "$wasm_target" -j 2
+        cargo check -p rusthinq-certificates --target "$wasm_target" -j 2
         cargo check -p rusthinq-broker --target "$wasm_target" -j 2
         cargo check -p rusthinq-runtime --features scripting --target "$wasm_target" -j 2
     fi
@@ -33,7 +34,8 @@ if rustup target list --installed 2>/dev/null | grep -qx wasm32-unknown-unknown;
     RUSTHINQ_WASM=target/wasm32-unknown-unknown/release/rusthinq_wasm.wasm \
         RUSTHINQ_WASM_NATIVE=target/release/examples/jsonl \
         node --test crates/rusthinq-wasm/js/test.mjs crates/rusthinq-wasm/js/broker.test.mjs \
-        crates/rusthinq-wasm/js/runtime.test.mjs crates/rusthinq-wasm/js/conformance.test.mjs
+        crates/rusthinq-wasm/js/runtime.test.mjs crates/rusthinq-wasm/js/conformance.test.mjs \
+        crates/rusthinq-wasm/js/authority.test.mjs
 fi
 node --check crates/rusthinq-app/assets/controls.js
 node --check crates/rusthinq-app/assets/cloud-feed.js

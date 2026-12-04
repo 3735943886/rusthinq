@@ -3,31 +3,27 @@
 use crate::tls::Identity;
 use openssl::{
     asn1::Asn1Time,
-    bn::{BigNum, MsbOption},
     ec::{EcGroup, EcKey},
     hash::MessageDigest,
     nid::Nid,
     pkey::{PKey, Private},
+    rand::rand_bytes,
     rsa::Rsa,
     sha::sha256,
     stack::Stack,
     x509::{
-        X509, X509Builder, X509NameBuilder, X509Req, X509StoreContext,
-        extension::{
-            AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage,
-            SubjectAlternativeName, SubjectKeyIdentifier,
-        },
-        store::X509StoreBuilder,
-        verify::X509VerifyFlags,
+        X509, X509Name, X509NameBuilder, X509NameRef, X509Req, X509StoreContext,
+        store::X509StoreBuilder, verify::X509VerifyFlags,
     },
 };
+use rusthinq_certificates::{self as shared, Issue};
 use rusthinq_protocol::{client_hello::hostname, lg_compat::TlsPolicy};
 use std::{
     collections::{HashMap, HashSet},
     io,
     path::Path,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -67,41 +63,8 @@ impl Authority {
             return Err(invalid("invalid CA parameters"));
         }
         let key = PKey::from_rsa(Rsa::generate(rsa_bits).map_err(crypto)?).map_err(crypto)?;
-        let mut subject = X509NameBuilder::new().map_err(crypto)?;
-        subject.append_entry_by_text("CN", name).map_err(crypto)?;
-        let subject = subject.build();
-        let mut cert = certificate(3650)?;
-        cert.set_subject_name(&subject).map_err(crypto)?;
-        cert.set_issuer_name(&subject).map_err(crypto)?;
-        cert.set_pubkey(&key).map_err(crypto)?;
-        cert.append_extension(
-            BasicConstraints::new()
-                .critical()
-                .ca()
-                .build()
-                .map_err(crypto)?,
-        )
-        .map_err(crypto)?;
-        cert.append_extension(
-            KeyUsage::new()
-                .critical()
-                .key_cert_sign()
-                .crl_sign()
-                .build()
-                .map_err(crypto)?,
-        )
-        .map_err(crypto)?;
-        let san = SubjectAlternativeName::new()
-            .dns(name)
-            .build(&cert.x509v3_context(None, None))
-            .map_err(crypto)?;
-        cert.append_extension(san).map_err(crypto)?;
-        let subject_key = SubjectKeyIdentifier::new()
-            .build(&cert.x509v3_context(None, None))
-            .map_err(crypto)?;
-        cert.append_extension(subject_key).map_err(crypto)?;
-        cert.sign(&key, MessageDigest::sha256()).map_err(crypto)?;
-        let cert = cert.build();
+        let tbs = shared::authority(name, &spki(&key)?, issue()?).map_err(refused)?;
+        let cert = signed(&tbs, &key)?;
         let pem = String::from_utf8(cert.to_pem().map_err(crypto)?)
             .map_err(|_| invalid("invalid PEM"))?;
         Ok(Self { cert, key, pem })
@@ -112,7 +75,7 @@ impl Authority {
     pub fn private_key_pem(&self) -> io::Result<Vec<u8>> {
         self.key.private_key_to_pem_pkcs8().map_err(crypto)
     }
-    /// Prebuild a CA-signed RSA leaf for a configured served name, never a peer-supplied name.
+    /// Prebuild a CA-signed leaf for a configured served name, never a peer-supplied name.
     pub fn server_identity(&self, name: &str, policy: TlsPolicy) -> io::Result<Identity> {
         if !hostname(name) {
             return Err(invalid("invalid served name"));
@@ -121,51 +84,9 @@ impl Authority {
         // also cheap enough to mint per requested name.
         let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).map_err(crypto)?;
         let key = PKey::from_ec_key(EcKey::generate(&group).map_err(crypto)?).map_err(crypto)?;
-        let mut subject = X509NameBuilder::new().map_err(crypto)?;
-        subject
-            .append_entry_by_text("O", "rusthinq-leaf")
-            .map_err(crypto)?;
-        subject.append_entry_by_text("CN", name).map_err(crypto)?;
-        let mut cert = certificate(3650)?;
-        cert.set_subject_name(&subject.build()).map_err(crypto)?;
-        cert.set_issuer_name(self.cert.subject_name())
-            .map_err(crypto)?;
-        cert.set_pubkey(&key).map_err(crypto)?;
-        cert.append_extension(BasicConstraints::new().critical().build().map_err(crypto)?)
-            .map_err(crypto)?;
-        cert.append_extension(
-            KeyUsage::new()
-                .digital_signature()
-                .key_encipherment()
-                .build()
-                .map_err(crypto)?,
-        )
-        .map_err(crypto)?;
-        cert.append_extension(
-            ExtendedKeyUsage::new()
-                .server_auth()
-                .build()
-                .map_err(crypto)?,
-        )
-        .map_err(crypto)?;
-        let san = SubjectAlternativeName::new()
-            .dns(name)
-            .build(&cert.x509v3_context(Some(&self.cert), None))
-            .map_err(crypto)?;
-        cert.append_extension(san).map_err(crypto)?;
-        let subject_key = SubjectKeyIdentifier::new()
-            .build(&cert.x509v3_context(Some(&self.cert), None))
-            .map_err(crypto)?;
-        cert.append_extension(subject_key).map_err(crypto)?;
-        let authority_key = AuthorityKeyIdentifier::new()
-            .keyid(false)
-            .issuer(true)
-            .build(&cert.x509v3_context(Some(&self.cert), None))
-            .map_err(crypto)?;
-        cert.append_extension(authority_key).map_err(crypto)?;
-        cert.sign(&self.key, MessageDigest::sha256())
-            .map_err(crypto)?;
-        let mut chain = cert.build().to_pem().map_err(crypto)?;
+        let ca = self.cert.to_der().map_err(crypto)?;
+        let tbs = shared::server(&ca, name, &spki(&key)?, issue()?).map_err(refused)?;
+        let mut chain = signed(&tbs, &self.key)?.to_pem().map_err(crypto)?;
         chain.extend_from_slice(self.pem.as_bytes());
         Ok(Identity {
             name: name.into(),
@@ -180,16 +101,28 @@ impl Authority {
         if public.bits() > 8192 || !csr.verify(&public).map_err(|_| SignError::InvalidCsr)? {
             return Err(SignError::InvalidCsr);
         }
-        let mut cert = certificate(3650).map_err(|_| SignError::Signing)?;
-        cert.set_subject_name(csr.subject_name())
-            .map_err(|_| SignError::Signing)?;
-        cert.set_issuer_name(self.cert.subject_name())
-            .map_err(|_| SignError::Signing)?;
-        cert.set_pubkey(&public).map_err(|_| SignError::Signing)?;
-        // Preserve bare openssl x509 -req behavior: never copy CSR extensions.
-        cert.sign(&self.key, MessageDigest::sha256())
-            .map_err(|_| SignError::Signing)?;
-        String::from_utf8(cert.build().to_pem().map_err(|_| SignError::Signing)?)
+        let spki = public
+            .public_key_to_der()
+            .map_err(|_| SignError::InvalidCsr)?;
+        let ca = self.cert.to_der().map_err(|_| SignError::Signing)?;
+        let issue = issue().map_err(|_| SignError::Signing)?;
+        let build = |subject: &X509NameRef| {
+            let subject = subject.to_der().map_err(|_| SignError::InvalidCsr)?;
+            shared::client_tbs(&ca, &subject, &spki, issue).map_err(|error| match error {
+                shared::Error::Request | shared::Error::Key => SignError::InvalidCsr,
+                _ => SignError::Signing,
+            })
+        };
+        // OpenSSL keeps a name's bytes as received; rewritten they are strict DER.
+        let tbs = match build(csr.subject_name()) {
+            Err(SignError::InvalidCsr) => {
+                let name = rewritten(csr.subject_name())?;
+                build(&name)?
+            }
+            built => built?,
+        };
+        let cert = signed(&tbs, &self.key).map_err(|_| SignError::Signing)?;
+        String::from_utf8(cert.to_pem().map_err(|_| SignError::Signing)?)
             .map_err(|_| SignError::Signing)
     }
 }
@@ -203,7 +136,12 @@ fn validate_issuer(issuer: &X509, key: &PKey<Private>) -> io::Result<()> {
     subject
         .append_entry_by_text("O", "rusthinq-ca-validation")
         .map_err(crypto)?;
-    let mut probe = certificate(1)?;
+    let mut probe = X509::builder().map_err(crypto)?;
+    probe.set_version(2).map_err(crypto)?;
+    let before = Asn1Time::days_from_now(0).map_err(crypto)?;
+    let after = Asn1Time::days_from_now(1).map_err(crypto)?;
+    probe.set_not_before(&before).map_err(crypto)?;
+    probe.set_not_after(&after).map_err(crypto)?;
     probe.set_subject_name(&subject.build()).map_err(crypto)?;
     probe
         .set_issuer_name(issuer.subject_name())
@@ -228,18 +166,38 @@ fn validate_issuer(issuer: &X509, key: &PKey<Private>) -> io::Result<()> {
     }
     Ok(())
 }
-fn certificate(days: u32) -> io::Result<X509Builder> {
-    let mut cert = X509::builder().map_err(crypto)?;
-    cert.set_version(2).map_err(crypto)?;
-    let mut serial = BigNum::new().map_err(crypto)?;
-    serial.rand(128, MsbOption::ONE, false).map_err(crypto)?;
-    let serial = serial.to_asn1_integer().map_err(crypto)?;
-    let before = Asn1Time::days_from_now(0).map_err(crypto)?;
-    let after = Asn1Time::days_from_now(days).map_err(crypto)?;
-    cert.set_serial_number(&serial).map_err(crypto)?;
-    cert.set_not_before(&before).map_err(crypto)?;
-    cert.set_not_after(&after).map_err(crypto)?;
-    Ok(cert)
+fn issue() -> io::Result<Issue> {
+    let mut serial = [0; 16];
+    rand_bytes(&mut serial).map_err(crypto)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| invalid("the clock is before 1970"))?;
+    Ok(Issue {
+        serial,
+        unix_s: now.as_secs(),
+    })
+}
+fn rewritten(name: &X509NameRef) -> Result<X509Name, SignError> {
+    let mut out = X509NameBuilder::new().map_err(|_| SignError::Signing)?;
+    for entry in name.entries() {
+        out.append_entry(entry).map_err(|_| SignError::InvalidCsr)?;
+    }
+    Ok(out.build())
+}
+fn spki(key: &PKey<Private>) -> io::Result<Vec<u8>> {
+    key.public_key_to_der().map_err(crypto)
+}
+fn signed(tbs: &[u8], key: &PKey<Private>) -> io::Result<X509> {
+    let signature = openssl::sign::Signer::new(MessageDigest::sha256(), key)
+        .and_then(|mut signer| signer.sign_oneshot_to_vec(tbs))
+        .map_err(crypto)?;
+    X509::from_der(&shared::assemble(tbs, &signature).map_err(refused)?).map_err(crypto)
+}
+fn refused(error: shared::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("certificate refused: {error:?}"),
+    )
 }
 fn crypto(error: openssl::error::ErrorStack) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, error)
