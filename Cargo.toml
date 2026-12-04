@@ -13,6 +13,7 @@ members = [
     "crates/rusthinq-broker",
     "crates/rusthinq-runtime",
     "crates/rusthinq-certificates",
+    "crates/rusthinq-cloud",
 ]
 resolver = "2"
 

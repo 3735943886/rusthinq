@@ -411,8 +411,10 @@ being redirected, and the other models were not power cycled.
 - **HTTPS provisioning and ThinQ1** (`https.rs`, `provisioning.rs`, `thinq1_http.rs`, the
   ThinQ1 `run` loop), and certificate minting: later steps of the same kind. A host needs
   provisioning before it can adopt a new appliance.
-- LG account, cloud bridge, firmware relay, external MQTT, retained inventory, management API,
-  driver file watching: they stay in the daemon.
+- LG account, cloud bridge and firmware relay: moving to `rusthinq-cloud`, see
+  `docs/sans-io-bridge.md`.
+- External MQTT, retained inventory, management API, driver file watching: they stay in the
+  daemon.
 - IL interpretation and any platform mapping: the consumer's.
 - Relaxing semantics 7 (reload holds back everything) to one device. Worth doing, but as its
   own behaviour change.
