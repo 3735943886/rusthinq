@@ -55,7 +55,8 @@ export interface RuntimeOptions {
 }
 export declare class RuntimeHost {
   static open(engine: RusthinqWasm, options: RuntimeOptions): Promise<RuntimeHost>;
-  serve(socket: Socket): number | null;
+  serve(socket: Socket, options?: { protocol?: 'thinq1' | 'thinq2' }): number | null;
+  metadata(metadata: import('./https.mjs').Metadata): void;
   command(device: string, prop: string, value: unknown): Promise<number>;
   reload(device: string): Promise<number | null>;
   forget(device: string): Promise<null>;

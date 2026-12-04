@@ -225,8 +225,8 @@ Each step leaves the daemon working and the full `check-0.2.sh` passing.
    over Node `net`/`tls` sockets in the loader. The parity test gains recorded appliance
    sessions.
 
-ThinQ1 (`lib.rs` `run`, `thinq1::Session`) follows the same pattern later. Step 1 already
-puts it on the shared registry.
+ThinQ1 follows the same pattern: `Thinq1Connection` (`thinq1.rs`) wraps `thinq1::Session`
+with the same `Action` rules; `rusthinq-server`'s `run` and the wasm broker both drive it.
 
 <a id="testing"></a>
 ## Testing
@@ -250,8 +250,8 @@ puts it on the shared registry.
 - **TLS stays in the host.** ThinQ1 needs TLS 1.0, CBC suites and `SECLEVEL=0`, which rustls
   does not offer, and Node's OpenSSL does. The SNI front door and certificate minting
   (`tls.rs`, `certificates.rs`) are separate steps.
-- **HTTPS provisioning and ThinQ1 HTTP** (`https.rs`, `provisioning.rs`, `thinq1_http.rs`) are
-  request → response handlers and move later the same way.
+- **HTTPS provisioning and ThinQ1 HTTP**: their answers are `rusthinq_protocol::provisioning`
+  and `rusthinq_protocol::thinq1_http`; reading bodies, limits and signing stay in each host.
 - **The runtime glue in `rusthinq-app`** connects broker events, the driver engine, timers,
   lifecycle, retained IL publishing and the bridge (`runtime.rs`, `runtime/scripting.rs`). A
   second host would otherwise have to rewrite it, and that would undo the point of this work.

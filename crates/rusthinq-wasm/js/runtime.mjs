@@ -68,9 +68,17 @@ export class RuntimeHost {
     engine.onTrap((trap) => this.#trap(trap));
   }
 
-  /** Take over an accepted (TLS) socket; null when admission failed. */
-  serve(socket) {
-    return this.#broker.serve(socket);
+  /** Take over an accepted (TLS) socket; null when admission failed. `protocol` as the broker's. */
+  serve(socket, options) {
+    return this.#broker.serve(socket, options);
+  }
+
+  /** What a ThinQ1 appliance told about itself over HTTPS (`https.mjs`'s `onMetadata`). Throws when it cannot be taken. */
+  metadata(metadata) {
+    if (this.#trapped) throw this.#trapped;
+    if (this.#closed) throw new RusthinqError('stopped', 'stopped');
+    const { device_id, model_name, device_type, model_id, sw_version } = metadata;
+    this.#act(() => this.#handle(this.#call('runtime_metadata', { device_id, model_name, device_type, model_id, sw_version })));
   }
 
   /** A property write for a device's driver. Resolves once the call is admitted. */

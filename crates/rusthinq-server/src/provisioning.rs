@@ -5,14 +5,15 @@ use crate::{
 };
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
-    Method, Request, Response, StatusCode,
+    Request, Response, StatusCode,
     body::{Bytes, Incoming},
     server::conn::http1,
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use rusthinq_protocol::client_hello::hostname;
-use serde_json::{Value, json};
+use rusthinq_protocol::provisioning::{
+    self, Body, Head, MAX_BODY, Reply, Routes, Unread, Unsigned,
+};
 use std::{convert::Infallible, io, sync::Arc, time::Duration};
 use tokio::{sync::broadcast, time::timeout};
 
@@ -38,7 +39,7 @@ impl Config {
             advertise_requested_host: false,
             api_server: None,
             mqtt_server: None,
-            max_body: 65536,
+            max_body: MAX_BODY,
             request_timeout: Duration::from_secs(10),
             connection_timeout: Duration::from_secs(30),
         }
@@ -52,14 +53,14 @@ pub struct UnhandledRequest {
     pub path: String,
     pub host: Option<String>,
 }
-pub const MAX_REPORTED_PATH: usize = 256;
+pub use rusthinq_protocol::provisioning::MAX_REPORTED_PATH;
 #[derive(Clone)]
 pub struct Service {
     state: Arc<State>,
 }
 struct State {
     config: Config,
-    root: String,
+    routes: Routes,
     signer: SigningHandle,
     unhandled: broadcast::Sender<UnhandledRequest>,
 }
@@ -72,47 +73,43 @@ impl Service {
         signer: SigningHandle,
         custom_root: Option<&[u8]>,
     ) -> io::Result<Self> {
-        if !hostname(&config.hostname)
-            || config.https_port == 0
-            || config.mqtts_port == 0
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        let root = match custom_root {
+            Some(root) => {
+                if root.len() > 262144
+                    || openssl::x509::X509::stack_from_pem(root)
+                        .map_err(io::Error::other)?
+                        .is_empty()
+                {
+                    return Err(invalid("invalid custom root"));
+                }
+                std::str::from_utf8(root)
+                    .map_err(io::Error::other)?
+                    .to_owned()
+            }
+            None => authority.certificate_pem().to_owned(),
+        };
+        let routes = Routes {
+            hostname: config.hostname.clone(),
+            https_port: config.https_port,
+            mqtts_port: config.mqtts_port,
+            advertise_requested_host: config.advertise_requested_host,
+            api_server: config.api_server.clone(),
+            mqtt_server: config.mqtt_server.clone(),
+            root,
+        };
+        if !routes.valid()
             || config.max_body == 0
-            || config.max_body > 65536
+            || config.max_body > MAX_BODY
             || config.request_timeout.is_zero()
             || config.connection_timeout.is_zero()
-            || [&config.api_server, &config.mqtt_server]
-                .into_iter()
-                .flatten()
-                .any(|url| url.is_empty() || url.len() > 2048 || url.chars().any(char::is_control))
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid provisioning configuration",
-            ));
-        }
-        let root = if let Some(root) = custom_root {
-            if root.len() > 262144
-                || openssl::x509::X509::stack_from_pem(root)
-                    .map_err(io::Error::other)?
-                    .is_empty()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid custom root",
-                ));
-            }
-            std::str::from_utf8(root)
-                .map_err(io::Error::other)?
-                .to_owned()
-        } else {
-            authority.certificate_pem().to_owned()
-        };
-        if root.len() > 262144 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "root exceeded"));
+            return Err(invalid("invalid provisioning configuration"));
         }
         Ok(Self {
             state: Arc::new(State {
                 config,
-                root,
+                routes,
                 signer,
                 unhandled: broadcast::channel(64).0,
             }),
@@ -122,146 +119,62 @@ impl Service {
         self.state.unhandled.subscribe()
     }
     pub(crate) async fn request(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
-        let path = request.uri().path();
-        match path {
-            "/route" => {
-                if request.method() != Method::GET {
-                    return empty(StatusCode::METHOD_NOT_ALLOWED);
-                }
-                let requested = request
-                    .headers()
-                    .get(hyper::header::HOST)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(host_header);
-                let config = &self.state.config;
-                let name = if config.advertise_requested_host {
-                    requested.unwrap_or(&config.hostname)
-                } else {
-                    &config.hostname
-                };
-                json_response(
-                    StatusCode::OK,
-                    json!({"resultCode":"0000","result":{
-                        "apiServer": config.api_server.clone().unwrap_or_else(|| endpoint("https", name, config.https_port)),
-                        "mqttServer": config.mqtt_server.clone().unwrap_or_else(|| endpoint("ssl", name, config.mqtts_port))
-                    }}),
-                )
+        let header = |name| {
+            request
+                .headers()
+                .get(name)
+                .and_then(|value: &hyper::header::HeaderValue| value.to_str().ok())
+        };
+        let length = header(hyper::header::CONTENT_LENGTH).and_then(|value| value.parse().ok());
+        let head = self.state.routes.head(
+            request.method().as_str(),
+            request.uri().path(),
+            request.uri().query(),
+            header(hyper::header::HOST),
+            header(hyper::header::CONTENT_TYPE),
+            length,
+            self.state.config.max_body,
+        );
+        let device = match head {
+            Head::Reply(reply) => return response(reply),
+            Head::Unhandled { path, host } => {
+                let method = request.method().to_string();
+                let _ = self
+                    .state
+                    .unhandled
+                    .send(UnhandledRequest { method, path, host });
+                return fallback();
             }
-            "/route/certificate" => {
-                if request.method() != Method::GET {
-                    return empty(StatusCode::METHOD_NOT_ALLOWED);
-                }
-                let named = request.uri().query().is_some_and(|query| {
-                    query.split('&').any(|pair| {
-                        let key = pair.split('=').next().unwrap_or("");
-                        percent_encoding::percent_decode_str(key)
-                            .decode_utf8()
-                            .is_ok_and(|key| key == "name")
-                    })
-                });
-                let result = if named {
-                    json!({"certificatePem":self.state.root})
-                } else {
-                    json!(["common-server", "aws-iot"])
-                };
-                json_response(StatusCode::OK, json!({"resultCode":"0000","result":result}))
+            Head::Body { device } => device,
+        };
+        let config = &self.state.config;
+        let read = timeout(
+            config.request_timeout,
+            Limited::new(request.into_body(), config.max_body).collect(),
+        )
+        .await;
+        let bytes = match read {
+            Ok(Ok(body)) => Ok(body.to_bytes()),
+            Ok(Err(error)) if error.is::<http_body_util::LengthLimitError>() => {
+                Err(Unread::TooLarge)
             }
-            _ if path.starts_with("/device/") && path.ends_with("/certificate") => {
-                if request.method() != Method::POST {
-                    return empty(StatusCode::METHOD_NOT_ALLOWED);
-                }
-                let Some(encoded) = path.get(8..path.len() - 12) else {
-                    return empty(StatusCode::BAD_REQUEST);
-                };
-                let device = match percent_encoding::percent_decode_str(encoded).decode_utf8() {
-                    Ok(device)
-                        if !device.is_empty()
-                            && device.len() <= 256
-                            && !device.contains(['/', '+', '#', '\0']) =>
-                    {
-                        device.into_owned()
-                    }
-                    _ => return empty(StatusCode::BAD_REQUEST),
-                };
-                if !request
-                    .headers()
-                    .get(hyper::header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok())
-                    .is_some_and(|value| {
-                        let mime = value.split(';').next().unwrap_or("").trim();
-                        mime.eq_ignore_ascii_case("application/json")
-                            || (mime.starts_with("application/") && mime.ends_with("+json"))
-                    })
-                {
-                    return empty(StatusCode::UNSUPPORTED_MEDIA_TYPE);
-                }
-                if request
-                    .headers()
-                    .get(hyper::header::CONTENT_LENGTH)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .is_some_and(|length| length > self.state.config.max_body as u64)
-                {
-                    return empty(StatusCode::PAYLOAD_TOO_LARGE);
-                }
-                let bytes = match timeout(
-                    self.state.config.request_timeout,
-                    Limited::new(request.into_body(), self.state.config.max_body).collect(),
-                )
-                .await
-                {
-                    Ok(Ok(body)) => body.to_bytes(),
-                    Ok(Err(error)) => {
-                        return empty(if error.is::<http_body_util::LengthLimitError>() {
-                            StatusCode::PAYLOAD_TOO_LARGE
-                        } else {
-                            StatusCode::BAD_REQUEST
-                        });
-                    }
-                    Err(_) => return empty(StatusCode::REQUEST_TIMEOUT),
-                };
-                let body: Value = match serde_json::from_slice(&bytes) {
-                    Ok(value) => value,
-                    Err(_) => return empty(StatusCode::BAD_REQUEST),
-                };
-                let Some(csr) = body.get("csr").and_then(Value::as_str) else {
-                    return empty(StatusCode::UNPROCESSABLE_ENTITY);
-                };
-                match timeout(
-                    self.state.config.request_timeout,
-                    self.state.signer.sign(&device, csr.as_bytes()),
-                )
-                .await
-                {
-                    Ok(Ok(pem)) => json_response(
-                        StatusCode::OK,
-                        json!({"resultCode":"0000","result":{"certificatePem":pem}}),
-                    ),
-                    Ok(Err(SignError::Busy | SignError::Stopped)) => json_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        json!({"resultCode":"9999"}),
-                    ),
-                    _ => json_response(StatusCode::OK, json!({"resultCode":"9999"})),
-                }
-            }
-            _ => {
-                let mut end = path.len().min(MAX_REPORTED_PATH);
-                while !path.is_char_boundary(end) {
-                    end -= 1;
-                }
-                let _ = self.state.unhandled.send(UnhandledRequest {
-                    method: request.method().to_string(),
-                    path: path[..end].to_owned(),
-                    host: request
-                        .headers()
-                        .get(hyper::header::HOST)
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(host_header)
-                        .map(str::to_owned),
-                });
-                fallback()
-            }
-        }
+            Ok(Err(_)) => Err(Unread::Malformed),
+            Err(_) => Err(Unread::TimedOut),
+        };
+        let (device, csr) = match provisioning::body(device, bytes.as_deref().map_err(|e| *e)) {
+            Body::Reply(reply) => return response(reply),
+            Body::Sign { device, csr } => (device, csr),
+        };
+        let result = timeout(
+            config.request_timeout,
+            self.state.signer.sign(&device, csr.as_bytes()),
+        )
+        .await;
+        response(provisioning::signed(match result {
+            Ok(Ok(pem)) => Ok(pem),
+            Ok(Err(SignError::Busy | SignError::Stopped)) => Err(Unsigned::Busy),
+            _ => Err(Unsigned::Refused),
+        }))
     }
 }
 fn fallback() -> Response<Full<Bytes>> {
@@ -297,28 +210,13 @@ impl LocalService for Service {
         })
     }
 }
-fn host_header(host: &str) -> Option<&str> {
-    let name = if let Some((name, port)) = host.rsplit_once(':') {
-        port.parse::<u16>().ok().filter(|port| *port != 0)?;
-        name
-    } else {
-        host
-    };
-    hostname(name).then_some(name)
-}
-fn endpoint(scheme: &str, host: &str, port: u16) -> String {
-    format!("{scheme}://{host}:{port}")
-}
-fn empty(status: StatusCode) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .body(Full::new(Bytes::new()))
-        .expect("static response")
-}
-fn json_response(status: StatusCode, value: Value) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .header(hyper::header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(value.to_string())))
-        .expect("static response")
+fn response(reply: Reply) -> Response<Full<Bytes>> {
+    let builder = Response::builder().status(reply.status);
+    match reply.json {
+        Some(value) => builder
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(value.to_string()))),
+        None => builder.body(Full::new(Bytes::new())),
+    }
+    .expect("static response")
 }

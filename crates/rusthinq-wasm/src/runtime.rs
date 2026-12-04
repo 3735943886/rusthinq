@@ -17,7 +17,7 @@ use crate::{
     Engine, Failure, boolean, broker::Broker, engine_error, failure, invalid, string, unsigned,
 };
 use base64::Engine as _;
-use rusthinq_broker::{Delivery, Protocol, Reject, SessionId, encode_publish};
+use rusthinq_broker::{Delivery, Metadata, Protocol, Reject, SessionId};
 use rusthinq_lifecycle::{Action, Device, SessionKey};
 use rusthinq_runtime::{
     Context, Event,
@@ -129,14 +129,10 @@ impl Host for Access<'_> {
             return Err(Reject::PayloadExceeded);
         }
         let _: Value = serde_json::from_slice(payload).map_err(|_| Reject::InvalidJson)?;
-        encode_publish(&format!("lime/devices/{}", id.device), payload, settings)
-            .map_err(|_| Reject::PayloadExceeded)?;
         let capacity = settings.outbound_capacity;
         let registry = self.broker.existing().ok_or(Reject::StaleSession)?;
         let entry = registry.route(id)?;
-        if entry.protocol != Protocol::ThinQ2 {
-            return Err(Reject::WrongTransport);
-        }
+        crate::broker::frame(entry.protocol, &id.device, payload, settings)?;
         let conn = entry.handle;
         let queued = self.state.deliveries.values().filter(|c| **c == conn);
         if queued.count() >= capacity {
@@ -537,6 +533,18 @@ pub(crate) fn dispatch(
             {
                 open.input(broker, input, now);
             }
+            Ok(())
+        }),
+        "runtime_metadata" => with(runtime, broker, request, |open, broker, (now, _)| {
+            let text = |name| string(request, name).map(str::to_owned);
+            let metadata = Metadata {
+                device_id: text("device_id")?,
+                model_name: text("model_name")?,
+                device_type: text("device_type")?,
+                model_id: text("model_id")?,
+                sw_version: text("sw_version")?,
+            };
+            open.input(broker, Input::Metadata(metadata), now);
             Ok(())
         }),
         "runtime_delivered" => with(runtime, broker, request, |open, broker, (now, _)| {

@@ -7,12 +7,14 @@ pub mod provisioning;
 pub mod retained;
 pub mod thinq1_http;
 pub mod tls;
+use rusthinq_broker::{
+    Action as BrokerAction, Entry, Receipt as BrokerReceipt, Registry, Settings, Thinq1Connection,
+};
 pub use rusthinq_broker::{
     BadPacket, Delivery, Disconnect, DownlinkRefusal, Event, MqttDiagnostic, MqttFailure, Protocol,
     Reject, RejectedPublish, SessionId,
 };
-use rusthinq_broker::{Entry, Registry};
-use rusthinq_protocol::thinq1::{self, Action, Input};
+use rusthinq_protocol::thinq1;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard},
@@ -292,36 +294,55 @@ impl Drop for Server {
     }
 }
 
-struct Guard {
+/// The connection core and its registry release. If the task does not reach `finish` (a
+/// panic, or its future dropped), the connection is released and reported Down with
+/// `Disconnect::Panic`.
+struct Live {
     shared: Arc<Shared>,
-    id: Option<SessionId>,
-    reason: Disconnect,
-    generation: u64,
+    conn: Thinq1Connection,
+    finished: bool,
 }
-impl Guard {
-    fn current(&self) -> bool {
-        self.shared.lock().is_current(self.id.as_ref())
-    }
-    fn publish(&self, event: Event) -> bool {
-        let state = self.shared.lock();
-        if !self.id.as_ref().is_some_and(|id| state.owns(id)) {
-            return false;
-        }
-        let _ = self.shared.events.send(event);
-        true
-    }
-}
-impl Drop for Guard {
+impl Drop for Live {
     fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
         let mut state = self.shared.lock();
-        if let Some(id) = state.finish(self.id.as_ref(), self.generation) {
-            let _ = self
-                .shared
-                .events
-                .send(Event::Down(id, self.reason.clone()));
+        if let Some(id) = state.finish(self.conn.session(), self.conn.generation()) {
+            let _ = self.shared.events.send(Event::Down(id, Disconnect::Panic));
         }
     }
 }
+type Receipts = HashMap<BrokerReceipt, oneshot::Sender<Delivery>>;
+type Write = Option<(Vec<u8>, Option<BrokerReceipt>)>;
+/// Run a batch's actions other than its write, under the registry lock it was made under.
+fn apply(
+    shared: &Shared,
+    receipts: &mut Receipts,
+    batch: Vec<BrokerAction<EntryHandle>>,
+) -> Result<Write, Disconnect> {
+    for action in batch {
+        match action {
+            BrokerAction::Write { frame, receipt } => return Ok(Some((frame, receipt))),
+            BrokerAction::Resolve(receipt, delivery) => {
+                if let Some(result) = receipts.remove(&receipt) {
+                    let _ = result.send(delivery);
+                }
+            }
+            BrokerAction::Event(event) => {
+                let _ = shared.events.send(event);
+            }
+            BrokerAction::Replaced(old) => shared.replaced(old, true),
+            BrokerAction::Close(reason) => return Err(reason),
+            // MQTT only.
+            BrokerAction::Diagnostic(_)
+            | BrokerAction::GenerationChanged { .. }
+            | BrokerAction::FailQueued => {}
+        }
+    }
+    Ok(None)
+}
+/// The tokio host of one ThinQ1 connection (see `rusthinq_broker::Thinq1Connection`).
 async fn run<S>(
     mut stream: S,
     shared: Arc<Shared>,
@@ -330,113 +351,100 @@ async fn run<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut guard = Guard {
-        shared: shared.clone(),
-        id: None,
-        reason: Disconnect::Panic,
-        generation,
-    };
     let config = &shared.config;
     let start = Instant::now();
-    let mut model = thinq1::Session::new(config.max_payload, config.idle_timeout, Duration::ZERO);
-    let mut deadline = config.idle_timeout;
-    let mut buffer = vec![0; config.read_chunk];
+    let settings = Settings {
+        max_payload: config.max_payload,
+        outbound_capacity: config.outbound_capacity,
+        idle_timeout: config.idle_timeout,
+    };
+    let mut live = Live {
+        shared: shared.clone(),
+        conn: Thinq1Connection::new(generation, settings),
+        finished: false,
+    };
     let (commands, mut outbound) = mpsc::channel::<Command>(config.outbound_capacity);
     let (close, mut closing) = watch::channel(false);
+    let handle = EntryHandle {
+        commands,
+        bridge: None,
+        close,
+    };
+    let mut receipts = Receipts::new();
+    let mut next_receipt: BrokerReceipt = 0;
+    let mut buffer = vec![0; config.read_chunk];
+    // A batch from a tick or command, run before polling on.
+    let mut pending = None;
     let reason = 'connection: loop {
-        if *stop.borrow() || *closing.borrow() || !guard.current() {
+        // Everything the core has to do before the next input.
+        loop {
+            let write = {
+                let mut state = shared.lock();
+                let batch = match pending.take() {
+                    Some(batch) => batch,
+                    None => match live.conn.poll(&mut state, &handle, start.elapsed()) {
+                        Some(batch) => batch,
+                        None => break,
+                    },
+                };
+                match apply(&shared, &mut receipts, batch) {
+                    Ok(write) => write,
+                    Err(reason) => break 'connection reason,
+                }
+            };
+            if let Some((frame, receipt)) = write
+                && let Err((reason, written)) = write_frame(
+                    &mut stream,
+                    &frame,
+                    config.write_timeout,
+                    &mut stop,
+                    &mut closing,
+                )
+                .await
+            {
+                if let Some(result) = receipt.and_then(|receipt| receipts.remove(&receipt)) {
+                    let _ = result.send(if written == 0 {
+                        Delivery::Failed
+                    } else {
+                        Delivery::Unknown
+                    });
+                }
+                break 'connection reason;
+            }
+        }
+        if *stop.borrow() || *closing.borrow() {
             break Disconnect::Closed;
         }
-        let outcome = tokio::select! {
+        let deadline = start + live.conn.next_deadline();
+        pending = Some(tokio::select! {
             _ = stop.changed() => break Disconnect::Closed,
             _ = closing.changed() => break Disconnect::Closed,
-            _ = tokio::time::sleep_until(start + deadline) => model.input(Input::Tick, start.elapsed()),
+            _ = tokio::time::sleep_until(deadline) => live.conn.tick(start.elapsed()),
             command = outbound.recv() => {
-                if let Some(command) = command {
-                    if !guard.current() { let _ = command.result.send(Delivery::Failed); break Disconnect::Closed; }
-                    let result = write_frame(&mut stream, &command.frame, config.write_timeout, &mut stop, &mut closing).await;
-                    let delivery = match &result { Ok(()) => Delivery::Sent, Err((_, 0)) => Delivery::Failed, Err(_) => Delivery::Unknown };
-                    if delivery==Delivery::Sent && let Some(id)=&guard.id {guard.publish(Event::Sent(id.clone(),command.payload));}
-                    let _ = command.result.send(delivery);
-                    if let Err((reason, _)) = result { break reason; }
-                }
-                continue;
+                let Some(command) = command else { continue };
+                next_receipt += 1;
+                receipts.insert(next_receipt, command.result);
+                let state = shared.lock();
+                live.conn.command(&state, command.frame, command.payload, next_receipt)
             }
             read = stream.read(&mut buffer) => match read {
-                Ok(0) => model.input(Input::End, start.elapsed()),
-                Ok(count) => model.input(Input::Bytes(&buffer[..count]), start.elapsed()),
+                Ok(0) => break live.conn.eof(start.elapsed()),
+                Ok(count) => {
+                    live.conn.feed(&buffer[..count]);
+                    continue;
+                }
                 Err(_) => break Disconnect::Io,
             }
-        };
-        for action in outcome.actions {
-            if !guard.current() {
-                break 'connection Disconnect::Closed;
-            }
-            match action {
-                Action::Identified(device) => {
-                    let id = SessionId { device, generation };
-                    let state = &mut shared.lock();
-                    // Admission order fences a slow older handshake, too.
-                    let handle = EntryHandle {
-                        commands: commands.clone(),
-                        bridge: None,
-                        close: close.clone(),
-                    };
-                    match state.identify(id.clone(), Protocol::ThinQ1, true, handle) {
-                        // ThinQ1 has never reported the replaced session Down here.
-                        Ok(Some(old)) => shared.replaced(old, false),
-                        Ok(None) => {}
-                        Err(reason) => break 'connection reason,
-                    }
-                    guard.id = Some(id.clone());
-                    let _ = shared.events.send(Event::Up(id));
-                }
-                Action::Send(frame) => {
-                    if let Err((reason, _)) = write_frame(
-                        &mut stream,
-                        &frame,
-                        config.write_timeout,
-                        &mut stop,
-                        &mut closing,
-                    )
-                    .await
-                    {
-                        break 'connection reason;
-                    }
-                    if let Some(id) = &guard.id {
-                        guard.publish(Event::Sent(id.clone(), frame[4..].to_vec()));
-                    }
-                }
-                Action::Data(payload) => {
-                    if !guard.publish(Event::Data(
-                        guard.id.clone().expect("identified data"),
-                        payload,
-                    )) {
-                        break 'connection Disconnect::Closed;
-                    }
-                }
-                Action::Response(body) => {
-                    if !guard.publish(Event::Response(
-                        guard.id.clone().expect("identified response"),
-                        body,
-                    )) {
-                        break 'connection Disconnect::Closed;
-                    }
-                }
-            }
-        }
-        if let Some(error) = outcome.error {
-            break Disconnect::Protocol(error);
-        }
-        match outcome.next_deadline {
-            Some(next) => deadline = next,
-            None => break Disconnect::Eof,
-        }
+        });
     };
-    guard.reason = reason;
+    {
+        let mut state = shared.lock();
+        let actions = live.conn.finish(&mut state, reason);
+        live.finished = true;
+        let _ = apply(&shared, &mut receipts, actions);
+    }
     // Remove the usable session before reporting queued failures.
     drop(stream);
-    drop(guard);
     outbound.close();
     while let Some(command) = outbound.recv().await {
         let _ = command.result.send(Delivery::Failed);

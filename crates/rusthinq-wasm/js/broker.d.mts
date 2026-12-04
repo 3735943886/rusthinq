@@ -27,7 +27,7 @@ export declare class ApplianceBroker {
   });
   configure(settings: BrokerSettings): Record<string, never>;
   /** The connection id, or null when admission failed (the socket is closed). */
-  serve(socket: Socket): number | null;
+  serve(socket: Socket, options?: { protocol?: 'thinq1' | 'thinq2' }): number | null;
   /** Rejects with RusthinqError (e.g. 'stale_session') before queueing. */
   send(session: Session, payload: string): Promise<Delivery>;
   close(session: Session): void;

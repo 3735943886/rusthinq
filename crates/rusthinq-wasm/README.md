@@ -31,8 +31,9 @@ const { outputs, error } = engine.invoke({ id: 'dev1', generation, function: '__
   `catch_unwind` cannot contain them. The loader turns a trap into `RusthinqTrap`, with the
   panic message, and refuses every later call. Discard the instance and prepare the devices
   again in a new one; `engine.onTrap` tells whoever owns it. Script errors are ordinary results and do not trap.
-- **Appliance connections.** `js/broker.mjs` serves ThinQ2 appliances from Node sockets through
-  the broker core: `broker.serve(socket)` for each accepted (TLS) socket, `broker.send(session,
+- **Appliance connections.** `js/broker.mjs` serves appliances from Node sockets through
+  the broker core: `broker.serve(socket)` for each accepted (TLS) socket (ThinQ2 MQTT;
+  `broker.serve(socket, { protocol: 'thinq1' })` for ThinQ1), `broker.send(session,
   payload)` for commands, events through `onEvent`. TLS, listening and ports stay with the
   host (ThinQ1-era appliances need Node's legacy TLS settings). The LG cloud bridge is not
   offered here. Types are in `js/broker.d.mts`.
@@ -41,12 +42,17 @@ const { outputs, error } = engine.invoke({ id: 'dev1', generation, function: '__
   `host.serve(socket)` and `host.command(device, prop, value)`. `save` must replace the bytes
   atomically and resolve only once they are durable; nothing is admitted before the first
   save. Publications are the driver's own text: their meaning (IL, retained values, entity
-  cleanup) is the consumer's. ThinQ1, provisioning a new appliance (HTTPS) and the LG bridge
-  are not offered. Types are in `js/runtime.d.mts`.
+  cleanup) is the consumer's. `host.metadata(m)` takes what a ThinQ1 appliance told over HTTPS,
+  which selects its driver. The LG bridge is not offered. Types are in `js/runtime.d.mts`.
 - **Certificates.** `js/authority.mjs` is the CA appliances trust: `Authority.generate` or
   `Authority.load`, `tlsOptions(authority, hostname)` for a TLS server that answers any requested
   name as the daemon does, `authority.sign(csr)` for appliance certificates. The module builds the
   certificates (the bytes are the daemon's); Node makes keys and signatures, so no key enters it.
+- **HTTPS.** `js/https.mjs` answers what appliances ask over HTTPS as the daemon does, from the
+  same `rusthinq-protocol` modules: ThinQ2 provisioning (where the MQTT server is, their root,
+  their certificate) and ThinQ1's XML requests, whose metadata goes to `onMetadata`:
+  `https.createServer(tlsOptions(authority, name), https(authority, { hostname: name },
+  { onMetadata: (m) => host.metadata(m) }))`. Types are in `js/https.d.mts`.
 - `examples/jsonl.rs` runs the same request handling natively. `js/test.mjs` checks that
   wasm and native answer identically, over every driver when `RUSTHINQ_SCRIPTS_CHECKOUT` is
   set. `js/broker.test.mjs` runs simulated appliances over real TCP sockets through the wasm

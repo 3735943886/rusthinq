@@ -1,6 +1,7 @@
-//! Appliance connections (ThinQ2 MQTT) for a host that owns the sockets.
+//! Appliance connections (ThinQ2 MQTT, and ThinQ1 with `conn_open {protocol: "thinq1"}`) for
+//! a host that owns the sockets.
 //!
-//! The ops wrap `rusthinq_broker::Connection` and its `Registry`. A connection id (`conn`)
+//! The ops wrap `rusthinq_broker::Connection` (or `Thinq1Connection`) and its `Registry`. A connection id (`conn`)
 //! is the registry's handle on a connection, so a `replaced` action names the connection
 //! the host must close. Bytes travel as base64. The host follows the action rules of
 //! `rusthinq_broker::Connection`: run actions in order, and after a successful `write`
@@ -11,8 +12,9 @@ use crate::{Failure, failure, invalid, string, unsigned};
 use base64::Engine as _;
 use rusthinq_broker::{
     Action, Clock, Connection, Delivery, Disconnect, Event, Protocol, Registry, Reject, Sample,
-    SessionId, Settings, encode_publish,
+    SessionId, Settings, Thinq1Connection, encode_publish,
 };
+use rusthinq_protocol::thinq1;
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, VecDeque},
@@ -21,13 +23,74 @@ use std::{
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
+pub(crate) enum Conn {
+    Thinq2(Box<Connection>),
+    Thinq1(Box<Thinq1Connection>),
+}
+impl Conn {
+    fn feed(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Thinq2(conn) => conn.feed(bytes),
+            Self::Thinq1(conn) => conn.feed(bytes),
+        }
+    }
+    fn next_deadline(&self) -> Duration {
+        match self {
+            Self::Thinq2(conn) => conn.next_deadline(),
+            Self::Thinq1(conn) => conn.next_deadline(),
+        }
+    }
+    fn session(&self) -> Option<&SessionId> {
+        match self {
+            Self::Thinq2(conn) => conn.session(),
+            Self::Thinq1(conn) => conn.session(),
+        }
+    }
+    fn tick(&mut self, now: Duration) -> Vec<Action<u32>> {
+        match self {
+            Self::Thinq2(conn) => conn.tick(now),
+            Self::Thinq1(conn) => conn.tick(now),
+        }
+    }
+    fn eof(&mut self, now: Duration) -> Disconnect {
+        match self {
+            Self::Thinq2(conn) => conn.eof(),
+            Self::Thinq1(conn) => conn.eof(now),
+        }
+    }
+    fn finish(&mut self, registry: &mut Registry<u32>, why: Disconnect) -> Vec<Action<u32>> {
+        match self {
+            Self::Thinq2(conn) => conn.finish(registry, why),
+            Self::Thinq1(conn) => conn.finish(registry, why),
+        }
+    }
+}
+/// A command's frame for this connection's protocol, as the daemon's hosts encode it.
+pub(crate) fn frame(
+    protocol: Protocol,
+    device: &str,
+    payload: &[u8],
+    settings: &Settings,
+) -> Result<Vec<u8>, Reject> {
+    if payload.len() > settings.max_payload {
+        return Err(Reject::PayloadExceeded);
+    }
+    let _: Value = serde_json::from_slice(payload).map_err(|_| Reject::InvalidJson)?;
+    match protocol {
+        Protocol::ThinQ2 => encode_publish(&format!("lime/devices/{device}"), payload, settings),
+        Protocol::ThinQ1 => thinq1::encode(payload, settings.max_payload)
+            .map_err(|_| rusthinq_protocol::mqtt::Error::Exceeded),
+    }
+    .map_err(|_| Reject::PayloadExceeded)
+}
+
 pub struct Broker {
     settings: Settings,
     max_connections: usize,
     generation_floor: u64,
     generation_ceiling: u64,
     registry: Option<Registry<u32>>,
-    connections: HashMap<u32, Connection>,
+    connections: HashMap<u32, Conn>,
     next: u32,
     /// What the runtime has not taken yet, when one is open.
     events: Option<Events>,
@@ -315,18 +378,26 @@ pub(crate) fn dispatch(
 ) -> Option<Result<Value, Failure>> {
     Some(match op {
         "broker_configure" => configure(broker, request),
-        "conn_open" => broker
-            .registry()
-            .admit()
-            .map_err(reject)
-            .map(|generation| {
-                broker.next = broker.next.wrapping_add(1);
-                let id = broker.next;
-                broker
-                    .connections
-                    .insert(id, Connection::new(generation, broker.settings.clone()));
-                json!({ "conn": id, "generation": generation, "next_deadline_ms": broker.settings.idle_timeout.as_millis() as u64 })
-            }),
+        "conn_open" => (|| {
+            let thinq1 = match request.get("protocol").and_then(Value::as_str) {
+                None | Some("thinq2") => false,
+                Some("thinq1") => true,
+                Some(_) => return Err(invalid("`protocol` is thinq1 or thinq2")),
+            };
+            let generation = broker.registry().admit().map_err(reject)?;
+            broker.next = broker.next.wrapping_add(1);
+            let id = broker.next;
+            let settings = broker.settings.clone();
+            let conn = if thinq1 {
+                Conn::Thinq1(Box::new(Thinq1Connection::new(generation, settings)))
+            } else {
+                Conn::Thinq2(Box::new(Connection::new(generation, settings)))
+            };
+            broker.connections.insert(id, conn);
+            Ok(
+                json!({ "conn": id, "generation": generation, "next_deadline_ms": broker.settings.idle_timeout.as_millis() as u64 }),
+            )
+        })(),
         "conn_feed" => (|| {
             let id = conn(request)?;
             let data = B64
@@ -339,7 +410,10 @@ pub(crate) fn dispatch(
             let id = conn(request)?;
             let (now, clock) = (now(request)?, clock(request)?);
             let (registry, connection) = open(broker, id)?;
-            let batch = connection.poll(registry, &id, now, &clock);
+            let batch = match connection {
+                Conn::Thinq2(conn) => conn.poll(registry, &id, now, &clock),
+                Conn::Thinq1(conn) => conn.poll(registry, &id, now),
+            };
             Ok(reply(broker, id, batch))
         })(),
         "conn_tick" => (|| {
@@ -352,21 +426,28 @@ pub(crate) fn dispatch(
             let id = conn(request)?;
             let payload = string(request, "payload")?.as_bytes().to_vec();
             let receipt = unsigned(request, "receipt")?;
-            // As `rusthinq_server::mqtt::Handle::send` validates before queueing.
-            let _: Value = serde_json::from_slice(&payload).map_err(|_| reject(Reject::InvalidJson))?;
-            let device = connection(broker, id)?
+            let conn = connection(broker, id)?;
+            let protocol = match conn {
+                Conn::Thinq2(_) => Protocol::ThinQ2,
+                Conn::Thinq1(_) => Protocol::ThinQ1,
+            };
+            let device = conn
                 .session()
                 .map(|session| session.device.clone())
                 .ok_or_else(|| reject(Reject::StaleSession))?;
-            let frame = encode_publish(&format!("lime/devices/{device}"), &payload, &broker.settings)
-                .map_err(|_| reject(Reject::PayloadExceeded))?;
+            // As the daemon's `send` validates before queueing.
+            let frame = frame(protocol, &device, &payload, &broker.settings).map_err(reject)?;
             let (registry, connection) = open(broker, id)?;
-            let batch = connection.command(registry, frame, payload, receipt);
+            let batch = match connection {
+                Conn::Thinq2(conn) => conn.command(registry, frame, payload, receipt),
+                Conn::Thinq1(conn) => conn.command(registry, frame, payload, receipt),
+            };
             Ok(reply(broker, id, Some(batch)))
         })(),
         "conn_eof" => (|| {
             let id = conn(request)?;
-            let why = connection(broker, id)?.eof();
+            let now = now(request).unwrap_or_default();
+            let why = connection(broker, id)?.eof(now);
             let (out, _) = finish(broker, id, why);
             Ok(json!({ "actions": out, "ended": true, "next_deadline_ms": null }))
         })(),
@@ -377,7 +458,11 @@ pub(crate) fn dispatch(
                 "io" => Disconnect::Io,
                 "write_timeout" => Disconnect::WriteTimeout,
                 "idle_timeout" => Disconnect::IdleTimeout,
-                _ => return Err(invalid("`reason` is closed, io, write_timeout or idle_timeout")),
+                _ => {
+                    return Err(invalid(
+                        "`reason` is closed, io, write_timeout or idle_timeout",
+                    ));
+                }
             };
             connection(broker, id)?;
             let (out, _) = finish(broker, id, why);
@@ -387,9 +472,6 @@ pub(crate) fn dispatch(
             let id = session_of(request)?;
             let registry = broker.registry();
             let entry = registry.route(&id).map_err(reject)?;
-            if entry.protocol != Protocol::ThinQ2 {
-                return Err(reject(Reject::WrongTransport));
-            }
             Ok(json!({ "conn": entry.handle }))
         })(),
         "sessions" => Ok(json!({
@@ -413,7 +495,7 @@ pub(crate) fn dispatch(
 }
 
 /// An open connection with the registry it was admitted to.
-fn open(broker: &mut Broker, id: u32) -> Result<(&mut Registry<u32>, &mut Connection), Failure> {
+fn open(broker: &mut Broker, id: u32) -> Result<(&mut Registry<u32>, &mut Conn), Failure> {
     let Broker {
         registry,
         connections,
@@ -427,7 +509,7 @@ fn open(broker: &mut Broker, id: u32) -> Result<(&mut Registry<u32>, &mut Connec
         .expect("connections are admitted by the registry");
     Ok((registry, connection))
 }
-fn connection(broker: &mut Broker, id: u32) -> Result<&mut Connection, Failure> {
+fn connection(broker: &mut Broker, id: u32) -> Result<&mut Conn, Failure> {
     broker
         .connections
         .get_mut(&id)

@@ -1,30 +1,24 @@
 //! Sans-IO appliance sessions (L3 core): the session registry that ThinQ1 and ThinQ2
 //! connections share, and the types they report with. No tokio, sockets, clock or files;
 //! `rusthinq-server` is the tokio host. See `docs/sans-io-broker.md`.
-use rusthinq_protocol::thinq1;
+use rusthinq_protocol::thinq1 as thinq1_protocol;
 
 mod connection;
 mod registry;
+mod thinq1;
 pub use connection::{
     Action, Bridge, Clock, Connection, NEW_PROVISIONING_DELAY, Receipt, Sample, Settings,
     encode_publish, mqtt_idle_timeout,
 };
 pub use registry::{Entry, Registry};
+pub use thinq1::Thinq1Connection;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SessionId {
     pub device: String,
     pub generation: u64,
 }
-/// What a ThinQ1 appliance told about itself over HTTP, before its session.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Metadata {
-    pub device_id: String,
-    pub model_name: String,
-    pub device_type: String,
-    pub model_id: String,
-    pub sw_version: String,
-}
+pub use rusthinq_protocol::thinq1_http::Metadata;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Up(SessionId),
@@ -132,7 +126,7 @@ pub enum Disconnect {
     Closed,
     Io,
     WriteTimeout,
-    Protocol(thinq1::Error),
+    Protocol(thinq1_protocol::Error),
     ThinQ2(rusthinq_protocol::thinq2::Error),
     Mqtt(MqttFailure),
     IdleTimeout,
