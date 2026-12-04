@@ -60,11 +60,12 @@ impl Service {
             let handler = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
                 let service = service.clone();
                 async move {
-                    let response = if request.uri().path().starts_with("/lgehadm/") {
-                        service.thin.request(request).await
-                    } else {
-                        service.provisioning.request(request).await
-                    };
+                    let response =
+                        if rusthinq_protocol::thinq1_http::is_thinq1(request.uri().path()) {
+                            service.thin.request(request).await
+                        } else {
+                            service.provisioning.request(request).await
+                        };
                     Ok::<_, Infallible>(response)
                 }
             });

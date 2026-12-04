@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 serde_json.workspace = true
+quick-xml = "0.42"
+chrono = { version = "0.4", default-features = false }

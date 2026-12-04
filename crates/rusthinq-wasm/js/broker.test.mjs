@@ -182,3 +182,118 @@ test('stop closes every connection and refuses new ones', options, async () => {
   await late.closed;
   server.close();
 });
+
+/** A ThinQ1 appliance: four-byte length, then JSON. */
+class Thinq1Appliance {
+  constructor(port) {
+    this.socket = net.connect(port, '127.0.0.1');
+    open.push(this.socket);
+    this.buffer = Buffer.alloc(0);
+    this.messages = [];
+    this.waiting = [];
+    this.closed = new Promise((resolve) => this.socket.on('close', resolve));
+    this.socket.on('data', (data) => {
+      this.buffer = Buffer.concat([this.buffer, data]);
+      while (this.buffer.length >= 4 && this.buffer.length >= 4 + this.buffer.readInt32BE(0)) {
+        const length = this.buffer.readInt32BE(0);
+        const message = JSON.parse(this.buffer.subarray(4, 4 + length).toString());
+        this.buffer = this.buffer.subarray(4 + length);
+        const waiter = this.waiting.shift();
+        if (waiter) waiter(message); else this.messages.push(message);
+      }
+    });
+  }
+  send(message) {
+    const body = Buffer.from(JSON.stringify(message));
+    const length = Buffer.alloc(4);
+    length.writeInt32BE(body.length);
+    // Split, as TCP may.
+    this.socket.write(Buffer.concat([length, body.subarray(0, 3)]));
+    this.socket.write(body.subarray(3));
+  }
+  next() {
+    const message = this.messages.shift();
+    if (message) return Promise.resolve(message);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('no message')), 3000);
+      this.waiting.push((value) => { clearTimeout(timer); resolve(value); });
+    });
+  }
+}
+
+async function setupThinq1(settings = {}) {
+  const engine = await RusthinqWasm.load(module);
+  const events = [];
+  const broker = new ApplianceBroker(engine, { onEvent: (event) => events.push(event) });
+  broker.configure(settings);
+  const server = net.createServer((socket) => broker.serve(socket, { protocol: 'thinq1' }));
+  open.push({ close: () => { broker.stop(); server.close(); } });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return { broker, events, server, port: server.address().port };
+}
+const devInfo = (id, command) => ({ Header: { 'x-lgedm-deviceId': id }, Body: { CmdWId: command, Cmd: 'DevInfo' } });
+
+test('ThinQ1: an appliance is acknowledged, reports data, takes a command and leaves', options, async () => {
+  const { broker, events, server, port } = await setupThinq1();
+  const appliance = new Thinq1Appliance(port);
+  appliance.send(devInfo('t1', 'w-1'));
+  assert.deepEqual(await appliance.next(), { Header: { 'x-lgedm-deviceId': 't1' }, Body: { CmdWId: 'w-1', ReturnCode: '0000' } });
+  await waitFor(() => events.some((e) => e.type === 'data'));
+  const session = events.find((e) => e.type === 'up').session;
+  assert.equal(session.device, 't1');
+  assert.deepEqual(JSON.parse(Buffer.from(events.find((e) => e.type === 'data').b64, 'base64')), devInfo('t1', 'w-1'));
+  assert.deepEqual(broker.sessions(), [session]);
+
+  const command = JSON.stringify({ Header: { 'x-lgedm-deviceId': 't1' }, Body: { Cmd: 'Control' } });
+  const delivered = broker.send(session, command);
+  assert.deepEqual(await appliance.next(), JSON.parse(command));
+  assert.equal(await delivered, 'sent');
+
+  // A response is reported, not acknowledged.
+  appliance.send({ Header: { 'x-lgedm-deviceId': 't1' }, Body: { ReturnCode: '0000', Value: 1 } });
+  await waitFor(() => events.some((e) => e.type === 'response'));
+  assert.deepEqual(events.find((e) => e.type === 'response').body, { ReturnCode: '0000', Value: 1 });
+
+  appliance.socket.end();
+  await waitFor(() => events.some((e) => e.type === 'down'));
+  assert.deepEqual(events.at(-1), { type: 'down', session, reason: 'Eof' });
+  await assert.rejects(broker.send(session, command), (error) => error instanceof RusthinqError && error.kind === 'stale_session');
+  server.close();
+});
+
+test('ThinQ1: a newer connection replaces the older one without reporting it down', options, async () => {
+  const { events, server, port } = await setupThinq1();
+  const first = new Thinq1Appliance(port);
+  first.send(devInfo('t1', 'a'));
+  await first.next();
+  const second = new Thinq1Appliance(port);
+  second.send(devInfo('t1', 'b'));
+  await second.next();
+  await first.closed;
+  const ups = events.filter((e) => e.type === 'up');
+  assert.equal(ups.length, 2);
+  assert.ok(!events.some((e) => e.type === 'down'));
+  server.close();
+});
+
+test('ThinQ1: another device id on the same connection ends it', options, async () => {
+  const { events, server, port } = await setupThinq1();
+  const appliance = new Thinq1Appliance(port);
+  appliance.send(devInfo('t1', 'a'));
+  await appliance.next();
+  appliance.send(devInfo('t2', 'b'));
+  await appliance.closed;
+  await waitFor(() => events.some((e) => e.type === 'down'));
+  assert.match(events.at(-1).reason, /DeviceIdChanged/);
+  server.close();
+});
+
+test('ThinQ1: an idle connection is closed', options, async () => {
+  const { server, port } = await setupThinq1({ idle_timeout_ms: 200 });
+  const started = performance.now();
+  const appliance = new Thinq1Appliance(port);
+  await appliance.closed;
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed >= 150 && elapsed < 2000, `closed after ${elapsed} ms`);
+  server.close();
+});

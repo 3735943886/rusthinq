@@ -1,9 +1,11 @@
-// Serve ThinQ2 appliance connections from Node sockets through rusthinq-wasm's broker core.
+// Serve appliance connections (ThinQ2 MQTT, ThinQ1) from Node sockets through rusthinq-wasm's
+// broker core.
 // The sockets come from the caller: TLS (and its legacy profile) and listening stay in the
 // host. The core decides everything else; this file only moves bytes and time.
 //
 //   const broker = new ApplianceBroker(engine, { onEvent });
 //   tls.createServer(options, (socket) => broker.serve(socket)).listen(8883);
+//   tls.createServer(options, (socket) => broker.serve(socket, { protocol: 'thinq1' })).listen(47878);
 //   await broker.send(session, JSON.stringify(command));   // 'sent' | 'failed' | 'unknown'
 //
 // The action rules are rusthinq_broker::Connection's: actions run in order, a write is the
@@ -55,11 +57,12 @@ export class ApplianceBroker {
   /**
    * Take over an accepted socket. Returns its connection id, or null when admission failed
    * (stopped, too many connections, generations exhausted): the socket is then closed.
+   * `protocol` is 'thinq2' (MQTT, the default) or 'thinq1'.
    */
-  serve(socket) {
+  serve(socket, { protocol = 'thinq2' } = {}) {
     let opened;
     try {
-      opened = this.#engine.request({ op: 'conn_open' });
+      opened = this.#engine.request({ op: 'conn_open', protocol });
     } catch (error) {
       // Called from a server's connection event: there is nobody to throw to.
       opened = { error: { kind: String(error?.message ?? error) } };
@@ -83,7 +86,7 @@ export class ApplianceBroker {
       });
     });
     socket.on('end', () => this.#enqueue(connection, async () => {
-      if (!connection.ended) await this.#run(connection, this.#engine.call('conn_eof', { conn }));
+      if (!connection.ended) await this.#run(connection, this.#engine.call('conn_eof', { conn, now_ms: this.#now(connection) }));
     }));
     socket.on('error', () => this.#enqueue(connection, () => this.#finish(connection, 'io')));
     socket.on('close', () => this.#enqueue(connection, () => this.#finish(connection, 'closed')));

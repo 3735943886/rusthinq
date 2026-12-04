@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 
 mod broker;
 mod certificates;
+mod https;
 mod runtime;
 
 /// Bumped when a request or response changes incompatibly.
@@ -188,12 +189,16 @@ fn outputs(outputs: &[Output]) -> Value {
 /// `js/broker.mjs`, which drives them from Node sockets.
 ///
 /// The app runtime (`rusthinq-runtime`) on top of both: `runtime_open`, `runtime_stored`,
-/// `runtime_step`, `runtime_delivered`, `runtime_command`, `runtime_reload`,
+/// `runtime_step`, `runtime_delivered`, `runtime_metadata` (what a ThinQ1 appliance told over
+/// HTTPS), `runtime_command`, `runtime_reload`,
 /// `runtime_forget`, `runtime_devices` and `runtime_stop`. See `runtime.rs` and
 /// `js/runtime.mjs`, which drives it.
 ///
 /// Certificates: `cert_authority`, `cert_server`, `cert_client` and `cert_assemble`. See
 /// `certificates.rs` and `js/authority.mjs`, which adds Node's keys and signatures.
+///
+/// HTTPS (ThinQ2 provisioning, ThinQ1 XML): `https_head`, `https_body` and `https_signed`. See
+/// `https.rs` and `js/https.mjs`, which serves them.
 pub fn handle(engine: &mut Engine, request: &str) -> String {
     let response = serde_json::from_str::<Value>(request)
         .map_err(|error| invalid(format!("not JSON: {error}")))
@@ -282,6 +287,7 @@ fn dispatch(engine: &mut Engine, request: &Map<String, Value>) -> Result<Value, 
         other => runtime::dispatch(engine, other, request)
             .or_else(|| broker::dispatch(&mut engine.broker, other, request))
             .or_else(|| certificates::dispatch(other, request))
+            .or_else(|| https::dispatch(other, request))
             .unwrap_or_else(|| Err(invalid(format!("unknown op `{other}`")))),
     }
 }

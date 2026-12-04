@@ -250,3 +250,37 @@ async function trappingEngine(trap) {
   };
   return new RusthinqWasm({ exports: { ...exports, rq_call } });
 }
+
+test('a ThinQ1 appliance gets the driver of the model it told over HTTPS', options, async () => {
+  const source = `
+fn start(ctx) { ctx.publish("init"); }
+fn on_data(ctx, bytes) { ctx.publish("data " + hex_encode(bytes)); }
+fn on_set_property(ctx, prop, value) { ctx.send_json(\`{"Header":{"x-lgedm-deviceId":"t1"},"Body":{"Cmd":"${'${'}prop}"}}\`); }
+`;
+  const { host, publications, events } = await setup({ source });
+  host.metadata({ device_id: 't1', model_name: 'MODEL', device_type: '201', model_id: '', sw_version: '1.0' });
+  const server = net.createServer((socket) => host.serve(socket, { protocol: 'thinq1' }));
+  open.push({ close: () => server.close() });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const socket = net.connect(server.address().port, '127.0.0.1');
+  open.push(socket);
+  const received = [];
+  socket.on('data', (data) => received.push(data));
+  const body = Buffer.from(JSON.stringify({ Header: { 'x-lgedm-deviceId': 't1' }, Body: { Cmd: 'DevInfo' } }));
+  const length = Buffer.alloc(4);
+  length.writeInt32BE(body.length);
+  socket.write(Buffer.concat([length, body]));
+  await waitFor(() => publications.includes('init'), 'init');
+  // Drivers see the monitoring data (B64) only.
+  const mon = Buffer.from(JSON.stringify({ Header: { 'x-lgedm-deviceId': 't1' }, Body: { Cmd: 'Mon', Format: 'B64', Data: 'AAE=' } }));
+  const monLength = Buffer.alloc(4);
+  monLength.writeInt32BE(mon.length);
+  socket.write(Buffer.concat([monLength, mon]));
+  await waitFor(() => publications.includes('data 0001'), 'data');
+  const [device] = host.devices();
+  assert.deepEqual([device.id, device.model, device.online], ['t1', 'MODEL', true]);
+  assert.ok(events.some((event) => event.type === 'online'));
+  await host.command('t1', 'Power', 'on');
+  await waitFor(() => Buffer.concat(received).includes('"Cmd":"Power"'), 'command');
+  await host.stop();
+});
