@@ -1,11 +1,12 @@
 //! Read-only, caller-owned account notification subscription. Never provisions appliances.
-use crate::{cloud::Error, pairing::Material};
+use crate::cloud::Error;
 use openssl::{
     hash::MessageDigest,
     pkey::PKey,
     rsa::Rsa,
     x509::{X509NameBuilder, X509Req},
 };
+pub use rusthinq_cloud::api::Subscription;
 use rusthinq_protocol::mqtt;
 use serde_json::{Value, json};
 use std::{io, time::Duration};
@@ -14,16 +15,6 @@ use tokio::{
     sync::{mpsc, watch},
     time::{interval, timeout},
 };
-pub struct Subscription {
-    pub client_id: String,
-    pub filters: Vec<String>,
-    pub material: Material,
-}
-impl std::fmt::Debug for Subscription {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("NotificationSubscription(<redacted>)")
-    }
-}
 pub fn identity() -> Result<(String, String), Error> {
     let key = PKey::from_rsa(Rsa::generate(2048).map_err(|_| Error::Crypto)?)
         .map_err(|_| Error::Crypto)?;

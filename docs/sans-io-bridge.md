@@ -17,8 +17,8 @@ Across the workspace, after #139–#144:
 | Area | Where | What it does | Plan |
 | --- | --- | --- | --- |
 | LG cloud session | `rusthinq-bridge/session.rs` | ThinQ2 MQTT client to LG and ThinQ1 RTI session, per bridged appliance | **Step 1 (done here)** |
-| LG HTTP API | `rusthinq-bridge/cloud.rs` (1,800 lines) | gateway, sign-in URL, token exchange and refresh, device list, removal, certificate OTP, pairing, notification subscription | Step 2 |
-| Pairing material | `rusthinq-bridge/pairing.rs` | the OTP-encrypted certificate request, the stored material's checks | Step 2 (crypto stays with the host) |
+| LG HTTP API | `rusthinq-bridge/cloud.rs` (1,800 lines) | gateway, sign-in URL, token exchange and refresh, device list, removal, certificate OTP, pairing, notification subscription | **Step 2 (done here)** |
+| Pairing material | `rusthinq-bridge/pairing.rs` | the OTP-encrypted certificate request, the stored material's checks | **Step 2 (done here)**; keys, RSA and X.509 stay with the host |
 | Account | `rusthinq-bridge/account.rs` | login state, token renewal timer, inventory | Step 3 |
 | Bridge supervision | `rusthinq-app/cloud_devices.rs` (1,100 lines) | which appliance is bridged, reconnect backoff 1–60 s, owner and stale checks, pairing checkpoints | Step 4 |
 | Bridge registry | `rusthinq-bridge/devices.rs` | registration, bind and unbind to the appliance session, downlink routing | Step 4 |
@@ -59,3 +59,21 @@ own tests on a clock the test holds.
   own "retained" check, so that refusal reason is never logged; the session still ends. Unchanged.
 - `openssl::sha::sha256` of a downlink (duplicate detection) became `sha2`; same digest.
 - `rusthinq-cloud` builds for `wasm32-unknown-unknown` and `wasm32-wasip1` (`scripts/check-0.2.sh`).
+
+## Step 2 notes
+
+- The flows are the old `async fn`s, moved nearly line for line. They run on
+  `rusthinq_cloud::effects`: a flow awaits an `Effect` (send a request, sleep, random bytes, the
+  time, generate a key and CSR, RSA-encrypt, check certificates), `Task::resume` hands it to the
+  host and takes the `Answer` back. No runtime and no waker: a flow moves only inside `resume`.
+  A wasm host answers the same effects from JavaScript.
+- What stays with the host: the HTTP client (HTTPS only, no redirects, no retries, 15 s, the
+  1 MB body limit), randomness, the clock, P-256 key generation and the CSR, RSA PKCS#1 v1.5
+  encryption with LG's OTP key, and X.509 checks of the material (`Check`).
+- The OAuth signature (HMAC-SHA1 with the app's fixed key) and the OTP envelope layout moved into
+  the core; the envelope test now runs both through OpenSSL and through a scripted host.
+- `Material` is the core's. The daemon checks it whole through `rusthinq_bridge::pairing::Validate`
+  (structure in the core, key and certificates in OpenSSL), so callers import that trait.
+- A flow that changes the account (`sign_in_url`, `exchange_code`, `authenticate`) runs on a copy
+  of the client and returns the copy: a discovered gateway is kept, a new account only when the
+  whole sign-in succeeded, as before.

@@ -7,7 +7,7 @@ use rusthinq_bridge::{
     account,
     cloud::{Client, NewDevice},
     devices::{BridgeHandle, DeregisterFuture, Deregistration, Registration},
-    pairing::Material,
+    pairing::{Material, Validate},
     session, transport,
 };
 use rusthinq_server::{ServerHandle, SessionId, mqtt};

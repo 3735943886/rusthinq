@@ -1,5 +1,11 @@
-//! Sans-IO LG cloud sessions (the bridge's L4 core): what one bridged appliance says to LG and
-//! what LG may say back. No tokio, sockets, clock or files. The host owns the connection, the
-//! clock (a `Duration` since its own epoch), delivery to the appliance and logging; see
-//! `docs/sans-io-bridge.md`. `rusthinq-bridge::session` is the tokio host.
+//! Sans-IO LG cloud side of the bridge: what one bridged appliance says to LG and what LG may say
+//! back ([`session`]), and the LG HTTP API as flows ([`api`], [`pairing`]) over [`effects`]. No
+//! tokio, sockets, clock, files or OpenSSL. The host owns connections, the clock (a `Duration`
+//! since its own epoch), randomness, keys and X.509, delivery to the appliance and logging; see
+//! `docs/sans-io-bridge.md`. `rusthinq-bridge` is the daemon's host.
+//!
+//! Flows log through `tracing`, which records nothing until a host installs a subscriber.
+pub mod api;
+pub mod effects;
+pub mod pairing;
 pub mod session;

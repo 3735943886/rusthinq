@@ -1,6 +1,6 @@
 //! Authenticated outbound LG TLS. No spawned tasks, retries, queues or detached sockets.
 //! Construct on the caller's owned blocking preparation task; connect is cancellable.
-use crate::pairing::{Material, service};
+use crate::pairing::{Material, Validate, service};
 use openssl::{
     pkey::PKey,
     ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion},

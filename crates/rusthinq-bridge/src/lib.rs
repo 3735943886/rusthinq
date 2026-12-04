@@ -6,7 +6,6 @@ pub mod passthrough;
 pub mod resolver;
 
 pub mod cloud;
-mod cloud_compat;
 
 pub mod pairing;
 
