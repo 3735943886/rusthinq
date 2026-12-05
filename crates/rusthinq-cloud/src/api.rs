@@ -11,7 +11,7 @@
 //! endpoints come from gateway discovery using country headers. These values identify the
 //! emulated LG app; they are not user credentials.
 use crate::{
-    effects::{Io, Task},
+    effects::{Io, Level, Task},
     pairing::{self, CertificateRequest, Check, Material},
 };
 use base64::Engine;
@@ -309,22 +309,30 @@ impl<'a> PairLog<'a> {
             ..self
         }
     }
-    /// `certificate_replaced`: the appliance's own certificate no longer works.
-    fn stopped(self, step: &'static str, certificate_replaced: bool) -> impl FnOnce(&Error) + 'a {
-        move |error| {
-            tracing::warn!(
-                device = self.device,
-                step,
-                ?error,
-                certificate_replaced,
-                listed = ?self.listed,
-                model = self.model,
-                device_type = self.device_type,
-                platform = self.platform,
-                inventory = ?self.inventory,
-                "LG pairing stopped"
-            )
+    /// Passes `result` through, logging a failure first. `certificate_replaced`: the
+    /// appliance's own certificate no longer works.
+    async fn check<T>(
+        self,
+        io: &Io,
+        step: &'static str,
+        certificate_replaced: bool,
+        result: Result<T, Error>,
+    ) -> Result<T, Error> {
+        if let Err(error) = &result {
+            let fields = json!({
+                "step": step,
+                "error": format!("{error:?}"),
+                "certificate_replaced": certificate_replaced,
+                "listed": self.listed,
+                "model": self.model,
+                "device_type": self.device_type,
+                "platform": self.platform,
+                "inventory": self.inventory,
+            });
+            io.log(Level::Warn, Some(self.device), "LG pairing stopped", fields)
+                .await;
         }
+        result
     }
 }
 
@@ -855,11 +863,13 @@ impl Client {
             {
                 // The device is not registered, which is the outcome removal asks for.
                 Err(Error::Api(code)) if code == "0101" => {
-                    tracing::info!(device, "LG registration already absent");
+                    let message = "LG registration already absent";
+                    io.log(Level::Info, Some(&device), message, json!({})).await;
                     Ok(())
                 }
                 Ok(_) => {
-                    tracing::info!(device, "LG registration removed");
+                    let message = "LG registration removed";
+                    io.log(Level::Info, Some(&device), message, json!({})).await;
                     Ok(())
                 }
                 Err(error) => Err(error),
@@ -1002,10 +1012,10 @@ impl Client {
         route: Url,
     ) -> Task<Result<PreparedPairing, Error>> {
         self.read(move |client, io| async move {
-            let devices = client
-                .devices(&io)
-                .await
-                .inspect_err(PairLog::new(&device).stopped("list_devices", false))?;
+            let devices = client.devices(&io).await;
+            let devices = PairLog::new(&device)
+                .check(&io, "list_devices", false, devices)
+                .await?;
             let registered = devices.iter().find(|entry| entry["deviceId"] == device.id);
             let alias = registered
                 .and_then(|entry| entry["alias"].as_str())
@@ -1016,15 +1026,12 @@ impl Client {
             let log = PairLog::new(&device).with_account(listed, &inventory);
             let step = match device.platform.as_str() {
                 "thinq2" => {
-                    let (otp, key) = client
-                        .otp(&io)
-                        .await
-                        .inspect_err(log.stopped("otp_certificate", false))?;
-                    PreparedStep::ThinQ2(
+                    let otp = client.otp(&io).await;
+                    let (otp, key) = log.check(&io, "otp_certificate", false, otp).await?;
+                    let prepared =
                         pairing::prepare_at(&io, route, &client.country, &device.id, &otp, &key)
-                            .await
-                            .inspect_err(log.stopped("route", false))?,
-                    )
+                            .await;
+                    PreparedStep::ThinQ2(log.check(&io, "route", false, prepared).await?)
                 }
                 "thinq1" => {
                     let gateway = client.gateway.as_ref().ok_or(Error::NotAuthenticated)?;
@@ -1065,10 +1072,9 @@ impl Client {
             let log = PairLog::new(&device).with_account(prepared.listed, &prepared.inventory);
             match prepared.step {
                 PreparedStep::ThinQ2(request) => {
-                    let paired = pairing::request_certificate(&io, &device.id, request)
-                        .await
-                        .inspect_err(log.stopped("device_certificate", false))?;
-                    client
+                    let paired = pairing::request_certificate(&io, &device.id, request).await;
+                    let paired = log.check(&io, "device_certificate", false, paired).await?;
+                    let registered = client
                         .register_paired(
                             &io,
                             NewDevice {
@@ -1078,12 +1084,12 @@ impl Client {
                             prepared.listed,
                             &prepared.inventory,
                         )
-                        .await
-                        .inspect_err(log.stopped("add_device", true))?;
+                        .await;
+                    log.check(&io, "add_device", true, registered).await?;
                     Ok(paired.material)
                 }
                 PreparedStep::ThinQ1(material) => {
-                    client
+                    let added = client
                         .add(
                             &io,
                             NewDevice {
@@ -1091,8 +1097,8 @@ impl Client {
                                 ..device.clone()
                             },
                         )
-                        .await
-                        .inspect_err(log.stopped("add_device", false))?;
+                        .await;
+                    log.check(&io, "add_device", false, added).await?;
                     Ok(material)
                 }
             }
@@ -1112,14 +1118,14 @@ impl Client {
         let log = PairLog::new(&log_device).with_account(listed, inventory);
         match self.add(io, device).await {
             Err(Error::Api(code)) if listed && code == "0005" => {
-                tracing::warn!(
-                    device = log.device,
-                    model = log.model,
-                    device_type = log.device_type,
-                    platform = log.platform,
-                    inventory,
-                    "LG refused a listed device with 0005; keeping pairing"
-                );
+                let fields = json!({
+                    "model": log.model,
+                    "device_type": log.device_type,
+                    "platform": log.platform,
+                    "inventory": inventory,
+                });
+                let message = "LG refused a listed device with 0005; keeping pairing";
+                io.log(Level::Warn, Some(log.device), message, fields).await;
                 Ok(())
             }
             result => result.map(|_| ()),

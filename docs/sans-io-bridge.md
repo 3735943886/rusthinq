@@ -151,3 +151,28 @@ own tests on a clock the test holds.
   later change.
 - Not in `link`: the account notification subscription (the `notify_*` ops still offer it),
   the firmware relay, and DNS (the host's resolver).
+
+## Keeping the boundary
+
+The same rules hold for every sans-IO core (`rusthinq-protocol`, `-broker`, `-certificates`,
+`-cloud`, `-lifecycle`, `-runtime`, `-scripting` without its `worker` feature):
+
+- **A behaviour lives in the core once; hosts only carry it out.** A decision in host code (an
+  `if` on what LG or an appliance said, a timeout, a retry, a backoff) is the smell: the other
+  host either lacks it or has a copy that will drift. Before `link`, the daemon's own bridge
+  and `link` had drifted apart in five places.
+- **Logs are outputs.** A core does not write logs: a flow awaits `Io::log`
+  (`Effect::Log`), the bridge returns `Output::Log`, and each host writes them at the level
+  the core chose (`rusthinq_bridge::cloud::log` in the daemon, `logs` and `lg_log` events in
+  wasm). A `tracing` call in a core would be lost in wasm.
+- **No I/O stack in a core's dependencies.** `scripts/check-0.2.sh` fails first if `cargo
+  tree` finds tokio, mio, socket2, hyper, reqwest, rumqttc, OpenSSL, native-tls, rustls,
+  tracing or log under one of them. The `wasm32-unknown-unknown` builds after it catch what
+  needs the OS; the `cargo tree` check also catches what compiles anywhere.
+- **Behaviour both hosts must have is tested once, on both.** The runtime's is
+  `rusthinq-runtime/tests/host-scenarios.json`, run by the daemon's and the wasm host. The
+  bridge gets the same once the daemon runs on `link`.
+
+`link` is one module per concern: `link/mod.rs` (the API, the inputs and the flow driver),
+`account_jobs.rs` (sign-in, renewal, logout and the credential store), `operations.rs` (the
+operations and their flows) and `sessions.rs` (one cloud session per appliance).

@@ -173,6 +173,8 @@ impl Host {
                 public: Vec::new(),
             })),
             Effect::Verify(_) => Answer::Verified(Ok(())),
+            // The bridge writes its flows' lines itself, as `Output::Log`.
+            Effect::Log(log) => panic!("a flow's log reached the host: {log:?}"),
             other => panic!("unexpected effect {other:?}"),
         }
     }
@@ -180,7 +182,7 @@ impl Host {
     fn take(&mut self) -> Vec<Output> {
         std::mem::take(&mut self.out)
             .into_iter()
-            .filter(|o| !matches!(o, Output::Log { .. }))
+            .filter(|o| !matches!(o, Output::Log(_)))
             .collect()
     }
     fn advance(&mut self, by: Duration) {
@@ -711,6 +713,6 @@ fn a_renewal_lg_refuses_stops_using_the_account_but_keeps_its_credentials() {
     assert!(status.error.unwrap().contains("Authentication"));
     assert!(host.out.iter().any(|o| matches!(
         o,
-        Output::Log { message, .. } if message == "cloud account failed"
+        Output::Log(log) if log.message == "cloud account failed"
     )));
 }

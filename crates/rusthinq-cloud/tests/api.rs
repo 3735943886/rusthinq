@@ -1,7 +1,7 @@
 //! LG flows run by a scripted host, as a wasm host runs them: no sockets, no runtime.
 use rusthinq_cloud::{
     api::{Client, Error, Gateway, Method, Request, Response},
-    effects::{Answer, Effect, Key, Step, Task},
+    effects::{Answer, Effect, Key, Level, Log, Step, Task},
     pairing::{Check, Material},
 };
 use serde_json::{Value, json};
@@ -16,6 +16,7 @@ struct Host {
     slept: Vec<Duration>,
     encrypted: Vec<Vec<u8>>,
     signed: Vec<Vec<u8>>,
+    logs: Vec<Log>,
 }
 /// A P-256 public key (SubjectPublicKeyInfo).
 const P256_SPKI: [u8; 91] = [
@@ -76,6 +77,10 @@ impl Host {
                 Answer::Verified(Ok(()))
             }
             Effect::Link(query) => panic!("{query:?}"),
+            Effect::Log(log) => {
+                self.logs.push(log);
+                Answer::Logged
+            }
         }
     }
 }
@@ -160,8 +165,19 @@ fn reads_are_retried_and_mutations_are_not() {
         host.run(client.remove_device("d".into())),
         Err(Error::Http(502))
     );
+    assert!(host.logs.is_empty());
     host.replies.push_back((400, json!({"resultCode":"0101"})));
     assert_eq!(host.run(client.remove_device("d".into())), Ok(()));
+    // The core's lines reach the host, which writes them; nothing logs behind its back.
+    assert_eq!(
+        host.logs,
+        [Log {
+            level: Level::Info,
+            device: Some("d".into()),
+            message: "LG registration already absent".into(),
+            fields: json!({}),
+        }]
+    );
 }
 
 #[test]
