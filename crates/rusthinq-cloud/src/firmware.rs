@@ -11,10 +11,21 @@
 //! - [`Hosts::protect_local_endpoints`] with an appliance's deploy once it is Ready;
 //! - [`Hosts::front_door`] with each ClientHello's name, and [`Hosts::handshake`] once a
 //!   local handshake ends.
+use crate::effects::{Level, Log};
 use rusthinq_protocol::client_hello::hostname;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 
+/// The line a host writes when [`Hosts::learn_payload`] refused an LG command for `device`
+/// (that delivery then fails), the same on every host.
+pub fn refused(device: &str, error: &Error) -> Log {
+    Log {
+        level: Level::Warn,
+        device: Some(device.into()),
+        message: "LG command refused by the firmware relay".into(),
+        fields: json!({ "error": format!("{error:?}") }),
+    }
+}
 /// The most firmware hosts a host keeps evidence of.
 pub const CAPACITY: usize = 256;
 /// The most relays open at once; more are refused.

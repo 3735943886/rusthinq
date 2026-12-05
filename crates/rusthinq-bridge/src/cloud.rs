@@ -85,7 +85,7 @@ impl Host {
             .dns_resolver(crate::resolver::dns_resolver())
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(rusthinq_cloud::api::CONNECT)
             .pool_max_idle_per_host(2)
             .build()
             .map_err(|_| Error::Network)?;

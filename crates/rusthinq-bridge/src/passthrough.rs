@@ -100,9 +100,19 @@ impl Relay {
     pub fn learn_command(&self, payload: &Value) -> io::Result<()> {
         self.with_hosts(|hosts, now| hosts.learn_command(payload, now))
     }
-    /// An LG command as it goes to the appliance.
-    pub fn learn_payload(&self, payload: &[u8]) -> io::Result<()> {
-        self.with_hosts(|hosts, now| hosts.learn_payload(payload, now))
+    /// An LG command as it goes to `device`'s appliance; a refusal is the line to write, and
+    /// that delivery fails.
+    pub fn learn_delivery(
+        &self,
+        device: &str,
+        payload: &[u8],
+    ) -> Result<(), rusthinq_cloud::effects::Log> {
+        let mut hosts = self.inner.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        let now = u64::try_from(self.inner.epoch.elapsed().as_millis())
+            .map_err(|_| crate::firmware::refused(device, &Error::Clock))?;
+        hosts
+            .learn_payload(payload, now)
+            .map_err(|error| crate::firmware::refused(device, &error))
     }
     pub fn confirm_local(&self, host: &str) -> io::Result<()> {
         self.with_hosts(|hosts, now| hosts.confirm_local(host, now))

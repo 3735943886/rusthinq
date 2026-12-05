@@ -380,7 +380,8 @@ pub enum Reply {
 
 const OPERATIONS: usize = 16;
 const ACTIVATION: Duration = Duration::from_secs(15);
-const CONNECT: Duration = Duration::from_secs(10);
+/// How long an LG connection may take to come up; then the bridge closes it.
+pub const CONNECT: Duration = Duration::from_secs(10);
 const RECONCILE: Duration = Duration::from_secs(900);
 const RECHECK: Duration = Duration::from_secs(60);
 /// The longest an operation runs; pairing gets the daemon's 30 s preparation and 90 s outcome.

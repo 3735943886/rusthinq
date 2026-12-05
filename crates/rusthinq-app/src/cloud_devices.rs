@@ -173,10 +173,10 @@ fn waited(receipt: Result<rusthinq_server::Receipt, rusthinq_server::Reject>) ->
 }
 impl Side {
     /// The firmware relay learns what LG commands before the appliance gets it.
-    fn learn(&self, payload: &[u8]) -> Result<(), ()> {
-        self.firmware.learn_payload(payload).map_err(|error| {
-            tracing::warn!(%error, "LG command refused by the firmware relay");
-        })
+    fn learn(&self, local: &Local, payload: &[u8]) -> Result<(), ()> {
+        self.firmware
+            .learn_delivery(&local.device, payload)
+            .map_err(|line| rusthinq_bridge::cloud::log(&line))
     }
 }
 impl host::Appliances for Side {
@@ -187,13 +187,13 @@ impl host::Appliances for Side {
         )
     }
     fn cloud(&self, local: &Local, generation: u64, payload: Vec<u8>) -> Delivering {
-        if self.learn(&payload).is_err() {
+        if self.learn(local, &payload).is_err() {
             return Box::pin(async { Delivery::Failed });
         }
         waited(self.broker.cloud(&session(local), generation, &payload))
     }
     fn send(&self, local: &Local, payload: Vec<u8>) -> Delivering {
-        if self.learn(&payload).is_err() {
+        if self.learn(local, &payload).is_err() {
             return Box::pin(async { Delivery::Failed });
         }
         waited(self.server.send(&session(local), &payload))

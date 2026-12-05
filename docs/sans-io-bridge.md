@@ -194,6 +194,11 @@ What the daemon and wasm hosts each still decided on their own moved into the co
   epoch, queue, cancellation and input checks are the only ones (see Step 7 notes).
 - **The calendar.** `rusthinq_broker::connection::Sample` is the wall clock in milliseconds;
   the broker derives the UTC calendar the timesync reply carries.
+- **Timeouts.** An LG connection that does not come up within `link::CONNECT` is closed by the
+  bridge: the wasm host has no timer of its own, and the daemon's TLS connector takes the same
+  value. Reaching LG's HTTPS servers may take `api::CONNECT`, which each request effect carries.
+- **A refused LG command.** `firmware::refused` is the line both hosts write when the firmware
+  relay refuses an LG command before it reaches the appliance (that delivery fails).
 
 ## Keeping the boundary
 

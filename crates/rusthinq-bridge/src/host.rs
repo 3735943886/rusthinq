@@ -503,7 +503,14 @@ async fn connection(
         });
     };
     let prepared = tokio::task::spawn_blocking(move || {
-        transport::Connector::new(&material, Default::default())
+        transport::Connector::new(
+            &material,
+            transport::Config {
+                // The bridge's own deadline, so whichever ends it first says the same.
+                timeout: link::CONNECT,
+                ..Default::default()
+            },
+        )
     })
     .await
     .unwrap_or_else(|error| Err(io::Error::other(error)));
