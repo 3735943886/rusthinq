@@ -1,16 +1,19 @@
-//! The daemon's account: commands and their admission, and what is published of it (status,
-//! the signed-in client, the logout epoch, the account's inventory). The account itself runs
+//! The daemon's account: its commands, and what is published of it (status, the signed-in
+//! client, the bridge's account epoch, the account's inventory). The account itself runs
 //! in the bridge, `rusthinq_cloud::link`, which [`crate::host`] drives: sign-in, renewal and
 //! credential storage happen there, as `rusthinq_cloud::account` decides.
-use crate::cloud::{Client, Host};
+use crate::{
+    cloud::{Client, Host},
+    host::Link,
+};
 pub use rusthinq_cloud::account::{Credentials, Error};
-use rusthinq_cloud::{account::code, link};
+use rusthinq_cloud::link;
 use serde::Serialize;
 use std::{
     io,
     sync::{Arc, Mutex},
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 /// Storage is supplied by L6; L4 owns network policy, not checkpoint files.
 pub trait CredentialStore: Send + Sync {
     fn credentials(&self) -> Option<Credentials>;
@@ -53,48 +56,49 @@ impl Status {
         self
     }
 }
-pub(crate) enum Action {
-    Login(String),
-    Complete(String),
-    Refresh,
-    Logout,
-}
-impl Action {
-    pub(crate) fn command(self) -> link::Command {
-        match self {
-            Self::Login(country) => link::Command::Login { country },
-            Self::Complete(url) => link::Command::Complete { url },
-            Self::Refresh => link::Command::Refresh,
-            Self::Logout => link::Command::Logout,
-        }
-    }
-}
-pub(crate) struct Command {
-    pub(crate) action: Action,
-    pub(crate) epoch: u64,
-    pub(crate) result: oneshot::Sender<Result<serde_json::Value, Error>>,
-}
-struct Admission {
-    commands: mpsc::Sender<Command>,
-    logout: mpsc::Sender<Command>,
+type Reply = oneshot::Sender<Result<serde_json::Value, Error>>;
+/// Where account commands go: the bridge once it is open; before that, in order, until it
+/// opens. What is published of the bridge's account (its epoch and signed-in client) changes
+/// under this lock only.
+pub(crate) struct Admission {
+    link: Option<Link>,
+    waiting: Vec<(link::Command, Reply)>,
     epoch: watch::Sender<u64>,
     client: watch::Sender<Option<Arc<Client>>>,
 }
+impl Admission {
+    fn submit(&mut self, link: &Link, command: link::Command, reply: Reply) {
+        let logout = matches!(command, link::Command::Logout);
+        let epoch = link.account(command, reply);
+        // A logout ends the account at once, not when the bridge gets round to it.
+        if logout {
+            self.client.send_replace(None);
+            self.epoch.send_replace(epoch);
+        }
+    }
+    /// The bridge opened: what waited for it goes in, in order.
+    pub(crate) fn open(&mut self, link: Link) {
+        for (command, reply) in std::mem::take(&mut self.waiting) {
+            self.submit(&link, command, reply);
+        }
+        self.link = Some(link);
+    }
+}
+/// Commands that may wait for the bridge to open, as many as it queues.
+const WAITING: usize = 8;
 #[derive(Clone)]
 pub struct Handle {
-    admission: Arc<Mutex<Admission>>,
+    pub(crate) admission: Arc<Mutex<Admission>>,
     status: watch::Receiver<Status>,
     client: watch::Receiver<Option<Arc<Client>>>,
     inventory: Arc<watch::Sender<Option<(String, u64, serde_json::Value)>>>,
 }
-/// The account's side of the bridge host: its commands, store and publications. The host
-/// takes it ([`crate::host::run`]); [`Runtime::run`] runs one without appliances.
+/// The account's side of the bridge host: its store and publications. The host takes it
+/// ([`crate::host::run`]); [`Runtime::run`] runs one without appliances.
 pub struct Runtime {
     pub(crate) store: Arc<dyn CredentialStore>,
     pub(crate) effects: Host,
     pub(crate) gateway: Option<String>,
-    pub(crate) commands: mpsc::Receiver<Command>,
-    pub(crate) logout: mpsc::Receiver<Command>,
     pub(crate) status: watch::Sender<Status>,
     pub(crate) handle: Handle,
 }
@@ -111,15 +115,11 @@ pub fn new(store: Arc<dyn CredentialStore>) -> io::Result<(Handle, Runtime)> {
     };
     let (status, watched) = watch::channel(status);
     let (client, clients) = watch::channel(None);
-    let (commands, received) = mpsc::channel(8);
-    let (logout, urgent) = mpsc::channel(1);
-    let (epoch, cancelled) = watch::channel(0);
-    drop(cancelled);
     let handle = Handle {
         admission: Arc::new(Mutex::new(Admission {
-            commands,
-            logout,
-            epoch,
+            link: None,
+            waiting: Vec::new(),
+            epoch: watch::channel(0).0,
             client,
         })),
         status: watched,
@@ -132,8 +132,6 @@ pub fn new(store: Arc<dyn CredentialStore>) -> io::Result<(Handle, Runtime)> {
             store,
             effects,
             gateway: None,
-            commands: received,
-            logout: urgent,
             status,
             handle,
         },
@@ -156,33 +154,38 @@ impl Runtime {
     }
     /// The account alone, with no appliances to bridge.
     pub async fn run(self, stop: watch::Receiver<bool>) -> io::Result<()> {
-        let link = crate::host::Link::open(&self, None)?;
+        let link = Link::open(&self, None)?;
         crate::host::run(link, self, None, stop).await
     }
 }
+/// How the bridge's operation failed, as an account error.
+fn error(failure: link::Failure) -> Error {
+    match failure.kind {
+        "busy" => Error::Busy,
+        "stale" | "not_signed_in" => Error::Unavailable,
+        "cancelled" => Error::Cancelled,
+        "invalid_input" => Error::InvalidInput,
+        // The bridge logged it.
+        _ => Error::Remote(rusthinq_cloud::api::Error::Api(failure.message)),
+    }
+}
 impl Handle {
-    /// The host's signed-in client, unless a logout was admitted that the bridge has not
-    /// taken yet (`epoch` is the bridge's). Whether it was published.
+    fn admission(&self) -> std::sync::MutexGuard<'_, Admission> {
+        self.admission.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// The host's signed-in client, unless a logout was admitted that the host has not
+    /// published yet (`epoch` is the bridge's). Whether it was published.
     pub(crate) fn publish_client(&self, epoch: u64, client: Option<Client>) -> bool {
-        let admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        let admission = self.admission();
         if *admission.epoch.borrow() != epoch {
             return false;
         }
         admission.client.send_replace(client.map(Arc::new));
         true
     }
-    /// The epoch admitted so far: logouts the bridge must take before anything newer.
-    pub(crate) fn admitted(&self) -> u64 {
-        *self
-            .admission
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .epoch
-            .borrow()
-    }
     /// Share successful account inventory reads without issuing another LG request.
     pub fn publish_inventory(&self, account: &str, epoch: u64, devices: serde_json::Value) {
-        let admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        let admission = self.admission();
         if devices.is_array()
             && *admission.epoch.borrow() == epoch
             && admission.client.borrow().as_ref().is_some_and(|client| {
@@ -198,7 +201,7 @@ impl Handle {
     }
     /// Refuse results belonging to a logged-out or replaced account lease.
     pub fn inventory_snapshot(&self) -> Option<serde_json::Value> {
-        let admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        let admission = self.admission();
         let saved = self.inventory.borrow();
         let (account, epoch, devices) = saved.as_ref()?;
         (*admission.epoch.borrow() == *epoch
@@ -213,52 +216,14 @@ impl Handle {
     pub fn clients(&self) -> watch::Receiver<Option<Arc<Client>>> {
         self.client.clone()
     }
+    /// The bridge's account epoch: it moves on at each logout.
     pub fn cancellation(&self) -> watch::Receiver<u64> {
-        self.admission
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .epoch
-            .subscribe()
+        self.admission().epoch.subscribe()
     }
-    pub fn authenticated_client(&self) -> Result<Arc<Client>, Error> {
-        let client = self
-            .client
-            .borrow()
-            .clone()
-            .filter(|c| c.authenticated())
-            .ok_or(Error::Unavailable)?;
-        Ok(client)
-    }
-    /// Read-only cloud inventory, bound to the captured authenticated account lease.
+    /// The account's appliances as LG lists them now ([`link::Command::Inventory`]).
     pub async fn list_devices(&self) -> Result<serde_json::Value, Error> {
-        let mut cancelled = self.cancellation();
-        let epoch = *cancelled.borrow();
-        let client = self.authenticated_client()?;
-        let mut clients = self.clients();
-        let account = client
-            .account_identity()
-            .ok_or(Error::Unavailable)?
-            .to_owned();
-        let deadline = client
-            .expires_at()
-            .ok_or(Error::Unavailable)?
-            .min(tokio::time::Instant::now() + std::time::Duration::from_secs(30));
-        let request = client.list_devices();
-        tokio::pin!(request);
-        loop {
-            tokio::select! { biased;
-                _ = cancelled.changed() => return Err(Error::Cancelled),
-                _ = tokio::time::sleep_until(deadline) => return Err(Error::Unavailable),
-                changed = clients.changed() => {
-                    if changed.is_err() || !clients.borrow().as_ref().is_some_and(|c| c.authenticated() && c.account_identity() == Some(account.as_str())) { return Err(Error::Cancelled); }
-                }
-                result = &mut request => {
-                    let devices = result.map_err(Error::Remote)?;
-                    self.publish_inventory(&account, epoch, serde_json::json!(devices));
-                    return Ok(serde_json::json!({"devices":devices}));
-                },
-            }
-        }
+        let link = self.admission().link.clone().ok_or(Error::Unavailable)?;
+        link.operate(link::Command::Inventory).await.map_err(error)
     }
     /// Read-only account status changes for application observers.
     pub fn status_updates(&self) -> watch::Receiver<Status> {
@@ -274,57 +239,31 @@ impl Handle {
         }
         status
     }
-    async fn request(&self, action: Action) -> Result<serde_json::Value, Error> {
+    async fn request(&self, command: link::Command) -> Result<serde_json::Value, Error> {
         let (result, reply) = oneshot::channel();
         {
-            let admission = self
-                .admission
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let previous = *admission.epoch.borrow();
-            let urgent = matches!(action, Action::Logout);
-            let epoch = if urgent {
-                previous.checked_add(1).ok_or(Error::Stopped)?
-            } else {
-                previous
-            };
-            let sender = if urgent {
-                &admission.logout
-            } else {
-                &admission.commands
-            };
-            sender
-                .try_send(Command {
-                    action,
-                    epoch,
-                    result,
-                })
-                .map_err(|error| match error {
-                    mpsc::error::TrySendError::Full(_) => Error::Busy,
-                    mpsc::error::TrySendError::Closed(_) => Error::Stopped,
-                })?;
-            if urgent {
-                admission.client.send_replace(None);
-                admission.epoch.send_replace(epoch);
+            let mut admission = self.admission();
+            match admission.link.clone() {
+                Some(link) => admission.submit(&link, command, result),
+                None if admission.waiting.len() < WAITING => {
+                    admission.waiting.push((command, result))
+                }
+                None => return Err(Error::Busy),
             }
         }
         reply.await.map_err(|_| Error::Stopped)?
     }
     pub async fn login(&self, country: String) -> Result<serde_json::Value, Error> {
-        if country.len() != 2 || !country.bytes().all(|b| b.is_ascii_uppercase()) {
-            return Err(Error::InvalidInput);
-        }
-        self.request(Action::Login(country)).await
+        self.request(link::Command::Login { country }).await
     }
     pub async fn complete(&self, url: String) -> Result<serde_json::Value, Error> {
-        code(&url)?;
-        self.request(Action::Complete(url)).await
+        self.request(link::Command::Complete { url }).await
     }
     pub async fn refresh(&self) -> Result<serde_json::Value, Error> {
-        self.request(Action::Refresh).await
+        self.request(link::Command::Refresh).await
     }
     pub async fn logout(&self) -> Result<serde_json::Value, Error> {
-        self.request(Action::Logout).await
+        self.request(link::Command::Logout).await
     }
 }
 #[cfg(test)]
@@ -349,9 +288,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn status_stops_reporting_a_login_once_its_token_expires() {
         let now = tokio::time::Instant::now();
-        let (commands, _) = mpsc::channel(1);
-        let (logout, _) = mpsc::channel(1);
-        let (epoch, _) = watch::channel(0);
         let (status, watched) = watch::channel(Status {
             logged_in: true,
             stored: true,
@@ -362,9 +298,9 @@ mod tests {
         });
         let handle = Handle {
             admission: Arc::new(Mutex::new(Admission {
-                commands,
-                logout,
-                epoch,
+                link: None,
+                waiting: Vec::new(),
+                epoch: watch::channel(0).0,
                 client: watch::channel(None).0,
             })),
             status: watched,

@@ -88,9 +88,9 @@ own tests on a clock the test holds.
   of the lifetime early, at most a minute; transient failures back off to 5 min, refusals from
   5 min to the token's lifetime, local errors stop) and the sign-in completion flow (exchange the
   code, then sign in with the token).
-- The daemon keeps its command queue, the logout priority and epochs, cancellation of an owned
-  operation, the credential store and the published status: they are about tokio tasks sharing
-  one account. A wasm host runs one command at a time and needs none of that.
+- The daemon kept its command queue, the logout priority and epochs, cancellation of an owned
+  operation, the credential store and the published status (until step 8: now only the store
+  and what is published).
 - `Renewal` no longer panics if a signed-in client had no expiry; it leaves the schedule alone.
 
 ## Step 4 notes
@@ -167,13 +167,33 @@ own tests on a clock the test holds.
   credentials stored before a sign-in is used; logout at once, cancelling what was admitted
   before it (an LG request not yet sent is not sent); a refused renewal stops using the
   account but keeps its credentials; operations end with the account they ran for; disabling
-  needs no account. `account.rs` keeps the admission (two channels, the epoch bumped as a
-  logout is admitted) and publishes status, the signed-in client and the inventory;
-  `account::Runtime::run` runs the account alone, without appliances.
+  needs no account. `account.rs` hands each command to `link` as it comes (in order, while
+  the bridge is still opening), publishes status, the signed-in client, `link`'s epoch and
+  the inventory, and has no queue or epoch of its own; `account::Runtime::run` runs the
+  account alone, without appliances.
 - Nothing starts before the host's first tick, so a test gateway applies before the stored
   credentials sign in; a host already stopped carries nothing out.
 - Removed: the daemon's tokio sessions (`session.rs`), `devices::BridgeHandle`,
   `CloudDeregistration` and `transport::prepare_thinq1`, all now in `link`.
+
+## Step 8 notes: one copy of each decision
+
+What the daemon and wasm hosts each still decided on their own moved into the cores:
+
+- **Appliance facts.** `link::Appliance::from_known` turns what a runtime holds (the session,
+  the model its driver was chosen by, the driver's session, the stored metadata, the device
+  type it reported) into the bridge's facts: a driver counts for the current session only,
+  stored metadata for the current incarnation only, empty text as unknown.
+- **Pairing fields.** `Command::Pair` takes the device and incarnation, and optionally the
+  alias, model, device type and protocol; `link` fills the rest from those facts when the
+  pairing starts (the alias defaults to the model), or fails it as `invalid_input`.
+- **The account's inventory on request.** `Command::Inventory`, an operation like the others;
+  the reconciliation's listing and this one both publish `Output::Inventory`. The daemon's
+  `GET /api/cloud/inventory` and wasm's `lg('inventory')` are it.
+- **The account's admission.** The daemon's account handle hands commands to `link`, whose
+  epoch, queue, cancellation and input checks are the only ones (see Step 7 notes).
+- **The calendar.** `rusthinq_broker::connection::Sample` is the wall clock in milliseconds;
+  the broker derives the UTC calendar the timesync reply carries.
 
 ## Keeping the boundary
 

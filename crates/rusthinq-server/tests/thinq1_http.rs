@@ -31,7 +31,6 @@ impl Clock for FixedClock {
     fn sample(&self) -> io::Result<Sample> {
         Ok(Sample {
             mid: 1_700_000_000_000,
-            calendar: [0; 7],
         })
     }
 }

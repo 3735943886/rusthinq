@@ -4,6 +4,8 @@ import type { Server as TlsServer } from 'node:tls';
 export interface FirmwareHost {
   firmwareRoute(hello: Buffer): { incomplete?: true; refuse?: true; relay?: string; local?: string | null };
   firmwareHandshake(name: string, ok: boolean): { error?: string };
+  /** The core's relay limits. */
+  firmwareLimits(): { relays: number; timeout_ms: number };
 }
 
 /**
@@ -16,6 +18,7 @@ export function frontDoor(
   options?: {
     /** TCP to LG's real `host`:443; resolve it so it does not reach this host. */
     connect?: (host: string) => Socket;
+    /** Replaces the core's connect timeout (tests). */
     timeout?: number;
     onDiagnostic?: (text: string) => void;
   },

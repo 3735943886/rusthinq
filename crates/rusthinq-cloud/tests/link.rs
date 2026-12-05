@@ -6,12 +6,15 @@ use rusthinq_cloud::{
     bridge::Local,
     effects::{Answer, Effect, Key},
     link::{Appliance, Bridge, Command, Delivery, Now, Output, Socket, Uplink},
-    pairing::Material,
+    pairing::{Check, Material},
     pairings::{CAPACITY, Owner, Pairings},
 };
 use rusthinq_protocol::mqtt;
 use serde_json::{Value, json};
 use std::{collections::VecDeque, time::Duration};
+
+/// A certificate as far as the bridge looks: the host parses it.
+const PEM: &str = "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n";
 
 fn ok(result: Value) -> (u16, Value) {
     (200, json!({"resultCode":"0000","result":result}))
@@ -33,9 +36,9 @@ fn material() -> Material {
         country: "KR".into(),
         api_server: "https://api.example".into(),
         mqtt_server: "ssl://mqtt.example:8883".into(),
-        ca_certificate: "CA".into(),
+        ca_certificate: PEM.into(),
         private_key: "KEY".into(),
-        certificate: "CERT".into(),
+        certificate: PEM.into(),
         pub_topic: "clip/pub".into(),
         prov_topic: "clip/prov".into(),
         sub_topic: "clip/d/sub".into(),
@@ -88,6 +91,10 @@ struct Host {
     held_credentials: Vec<u64>,
     /// What the host has to carry out itself.
     out: Vec<Output>,
+    /// The pairing material is not valid now.
+    expired: bool,
+    /// Material checked as valid now, before connecting.
+    checked: usize,
 }
 impl Host {
     fn new(pairings: Option<&[u8]>, replies: Vec<(u16, Value)>) -> Self {
@@ -119,6 +126,8 @@ impl Host {
             credentials: Vec::new(),
             held_credentials: Vec::new(),
             out: Vec::new(),
+            expired: false,
+            checked: 0,
         };
         host.settle();
         host
@@ -172,6 +181,14 @@ impl Host {
                 private: "PRIVATE".into(),
                 public: Vec::new(),
             })),
+            Effect::Verify(Check::Material(_, true)) => {
+                self.checked += 1;
+                Answer::Verified(if self.expired {
+                    Err(rusthinq_cloud::api::Error::InvalidResponse)
+                } else {
+                    Ok(())
+                })
+            }
             Effect::Verify(_) => Answer::Verified(Ok(())),
             // The bridge writes its flows' lines itself, as `Output::Log`.
             Effect::Log(log) => panic!("a flow's log reached the host: {log:?}"),
@@ -214,7 +231,7 @@ fn connect(out: &[Output]) -> u64 {
                     (device.as_str(), host.as_str(), *port),
                     ("d", "mqtt.example", 8883)
                 );
-                assert_eq!(tls.ca.as_deref(), Some("CA"));
+                assert_eq!(tls.ca.as_deref(), Some(PEM));
                 assert_eq!(tls.key.as_deref(), Some("KEY"));
                 Some(*conn)
             }
@@ -715,4 +732,109 @@ fn a_renewal_lg_refuses_stops_using_the_account_but_keeps_its_credentials() {
         o,
         Output::Log(log) if log.message == "cloud account failed"
     )));
+}
+
+#[test]
+fn appliance_facts_count_only_what_is_current() {
+    use rusthinq_cloud::link::{Known, Stored};
+    let stored = Stored {
+        incarnation: 2,
+        model_name: "STORED",
+        device_type: "501",
+        thinq2: false,
+    };
+    let known = Known {
+        incarnation: 2,
+        online: true,
+        session: Some(7),
+        chosen: Some((7, "CHOSEN", true)),
+        driver: Some(7),
+        stored: Some(stored),
+        ..Known::default()
+    };
+    let facts = Appliance::from_known(known);
+    assert_eq!(facts.model.as_deref(), Some("CHOSEN"));
+    assert_eq!(facts.thinq2, Some(true));
+    assert_eq!(facts.device_type.as_deref(), Some("501"));
+    assert!(facts.driver && facts.online);
+    // A driver chosen, or running, for an earlier session does not count.
+    let facts = Appliance::from_known(Known {
+        chosen: Some((6, "CHOSEN", true)),
+        driver: Some(6),
+        ..known
+    });
+    assert_eq!(facts.model.as_deref(), Some("STORED"));
+    assert_eq!(facts.thinq2, Some(false));
+    assert!(!facts.driver);
+    // Nor what was stored for an earlier incarnation; nor empty text.
+    let facts = Appliance::from_known(Known {
+        chosen: Some((7, "", true)),
+        stored: Some(Stored {
+            incarnation: 1,
+            ..stored
+        }),
+        ..known
+    });
+    assert_eq!((facts.model, facts.device_type), (None, None));
+    // The type the appliance reported comes first.
+    let facts = Appliance::from_known(Known {
+        reported_type: Some("401"),
+        ..known
+    });
+    assert_eq!(facts.device_type.as_deref(), Some("401"));
+    let facts = Appliance::from_known(Known {
+        reported_type: Some(""),
+        ..known
+    });
+    assert_eq!(facts.device_type.as_deref(), Some("501"));
+    assert!(
+        !Appliance::from_known(Known {
+            session: None,
+            ..known
+        })
+        .driver
+    );
+}
+
+#[test]
+fn material_not_valid_now_is_never_connected_with() {
+    let mut replies = sign_in();
+    // The account is reconciled again meanwhile.
+    for _ in 0..4 {
+        replies.push(ok(json!({ "devices": [{ "deviceId": "d" }] })));
+    }
+    let mut host = Host::new(Some(&paired()), replies);
+    host.expired = true;
+    host.bridge.appliance("d", Some(online(7)), host.now);
+    host.settle();
+    let local = Local {
+        device: "d".into(),
+        generation: 7,
+    };
+    host.bridge.ready(
+        &local,
+        json!({ "data": { "appInfo": {}, "platformInfo": {} } }),
+        host.now,
+    );
+    host.settle();
+    assert_eq!(host.checked, 1);
+    for _ in 0..10 {
+        host.advance(Duration::from_secs(61));
+    }
+    let out = host.take();
+    assert!(
+        out.iter().all(|o| !matches!(o, Output::Connect { .. })),
+        "{out:?}"
+    );
+    // Stopped, as when LG refuses the handshake, until it is enabled again: not tried again.
+    assert_eq!(host.checked, 1);
+    let status = &host.bridge.statuses()[0];
+    assert!(!status.connected);
+    assert!(
+        status
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("not valid now")),
+        "{status:?}"
+    );
 }

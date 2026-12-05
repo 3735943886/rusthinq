@@ -135,7 +135,20 @@ impl Io {
         })
         .await
     }
-    pub(crate) async fn send(&self, request: Request) -> Result<Response, Error> {
+    /// Every host's limits, decided here once: HTTPS only, a body of at most
+    /// [`LIMIT`](crate::api::LIMIT) (the host stops reading a response there too) and a
+    /// deadline of at most [`TIMEOUT`](crate::api::TIMEOUT).
+    pub(crate) async fn send(&self, mut request: Request) -> Result<Response, Error> {
+        if request.url.scheme() != "https"
+            || request
+                .body
+                .as_ref()
+                .is_some_and(|body| body.len() > crate::api::LIMIT)
+        {
+            return Err(Error::InvalidInput);
+        }
+        let most = crate::api::TIMEOUT;
+        request.timeout = Some(request.timeout.map_or(most, |timeout| timeout.min(most)));
         match self.effect(Effect::Send(request)).await {
             Answer::Response(result) => result,
             _ => Err(Error::Crypto),
@@ -194,12 +207,17 @@ impl Io {
         })
     }
     pub(crate) async fn encrypt(&self, key: &str, plain: Vec<u8>) -> Result<Vec<u8>, Error> {
+        crate::pairing::encryption_key(key)?;
         let effect = Effect::Encrypt {
             key: key.into(),
             plain,
         };
         match self.effect(effect).await {
-            Answer::Encrypted(result) => result,
+            Answer::Encrypted(result) => {
+                let ciphertext = result?;
+                crate::pairing::encrypted(&ciphertext)?;
+                Ok(ciphertext)
+            }
             _ => Err(Error::Crypto),
         }
     }
@@ -219,6 +237,7 @@ impl Io {
         self.effect(Effect::Log(log)).await;
     }
     pub(crate) async fn verify(&self, check: Check) -> Result<(), Error> {
+        check.limits()?;
         match self.effect(Effect::Verify(check)).await {
             Answer::Verified(result) => result,
             _ => Err(Error::Crypto),

@@ -92,14 +92,21 @@ impl Link {
             bridge = bridge.with_gateway(gateway).map_err(invalid)?;
         }
         bridge.tick(now);
-        Ok(Self(Arc::new(Shared {
+        let link = Self(Arc::new(Shared {
             bridge: Mutex::new(bridge),
             wake: Notify::new(),
             effects,
             waiters: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
             stopped: AtomicBool::new(false),
-        })))
+        }));
+        account
+            .handle
+            .admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .open(link.clone());
+        Ok(link)
     }
     fn now(&self) -> Now {
         Now {
@@ -117,14 +124,16 @@ impl Link {
         self.0.wake.notify_one();
         result
     }
-    fn waiter(&self, waiter: Waiter) -> u64 {
+    /// Its request id; none once stopped (the waiter is dropped: its caller sees it stopped).
+    fn waiter(&self, waiter: Waiter) -> Option<u64> {
+        let mut waiters = self.0.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        // Under the lock `stop` empties them with, so none is left behind.
+        if self.0.stopped.load(Ordering::Acquire) {
+            return None;
+        }
         let id = self.0.next.fetch_add(1, Ordering::Relaxed);
-        self.0
-            .waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, waiter);
-        id
+        waiters.insert(id, waiter);
+        Some(id)
     }
     pub fn statuses(&self) -> Vec<link::Status> {
         self.bridge().statuses()
@@ -150,21 +159,17 @@ impl Link {
     }
     /// A pairing operation ([`Command::Pair`], `Adopt`, `Enable`, `Unpair`).
     pub async fn operate(&self, command: Command) -> Result<Value, Failure> {
-        if self.0.stopped.load(Ordering::Acquire) {
-            return Err(stopped());
-        }
         let (result, reply) = oneshot::channel();
-        let request = self.waiter(Waiter::Operation(result));
+        let request = self.waiter(Waiter::Operation(result)).ok_or_else(stopped)?;
         self.with(|bridge, now| bridge.command(request, command, now));
         reply.await.unwrap_or_else(|_| Err(stopped()))
     }
     /// Tell LG the quiesced `device` is gone.
     pub async fn deregister(&self, device: &str) -> Result<(), String> {
-        if self.0.stopped.load(Ordering::Acquire) {
-            return Err(stopped().message);
-        }
         let (result, reply) = oneshot::channel();
-        let request = self.waiter(Waiter::Operation(result));
+        let request = self
+            .waiter(Waiter::Operation(result))
+            .ok_or_else(|| stopped().message)?;
         self.with(|bridge, now| bridge.deregister(request, device, now));
         match reply.await {
             Ok(Ok(_)) => Ok(()),
@@ -172,10 +177,19 @@ impl Link {
             Err(_) => Err(stopped().message),
         }
     }
-    fn account(&self, command: account::Command) {
-        let account::Command { action, result, .. } = command;
-        let request = self.waiter(Waiter::Account(result));
-        self.with(|bridge, now| bridge.command(request, action.command(), now));
+    /// An account command; `reply` gets its result. The bridge's epoch after it.
+    pub(crate) fn account(
+        &self,
+        command: Command,
+        reply: oneshot::Sender<Result<Value, account::Error>>,
+    ) -> u64 {
+        match self.waiter(Waiter::Account(reply)) {
+            Some(request) => self.with(|bridge, now| {
+                bridge.command(request, command, now);
+                bridge.epoch()
+            }),
+            None => self.bridge().epoch(),
+        }
     }
     fn answer(&self, request: u64, answer: Answered) {
         let waiter = self
@@ -219,7 +233,7 @@ struct Host {
 /// timers, with `appliances` (none: the account alone).
 pub async fn run(
     link: Link,
-    mut account: account::Runtime,
+    account: account::Runtime,
     appliances: Option<Arc<dyn Appliances>>,
     mut stop: watch::Receiver<bool>,
 ) -> io::Result<()> {
@@ -251,10 +265,6 @@ pub async fn run(
             owner.with(|bridge, now| bridge.credentials_stored(id, result, now));
         }
     });
-    // Logouts admitted before the start come first, as the daemon's account took them.
-    while let Ok(command) = account.logout.try_recv() {
-        link.account(command);
-    }
     let mut host = Host {
         link: link.clone(),
         account,
@@ -265,7 +275,6 @@ pub async fn run(
         credentials,
         published: None,
     };
-    let (mut commands_open, mut logout_open) = (true, true);
     // Nothing is carried out once stopped, not even what opening asked.
     while !*stop.borrow() {
         let outputs = link.bridge().take();
@@ -275,18 +284,6 @@ pub async fn run(
         tokio::select! {
             biased;
             _ = stop.changed() => break,
-            command = host.account.logout.recv(), if logout_open => match command {
-                Some(command) => link.account(command),
-                None => logout_open = false,
-            },
-            command = host.account.commands.recv(), if commands_open => match command {
-                // Admitted before a logout the bridge has taken since: cancelled.
-                Some(command) if command.epoch != host.account.handle.admitted() => {
-                    let _ = command.result.send(Err(account::Error::Cancelled));
-                }
-                Some(command) => link.account(command),
-                None => commands_open = false,
-            },
             _ = link.0.wake.notified() => {},
             _ = tokio::time::sleep_until(link.0.effects.instant(deadline.unwrap_or_default())),
                 if deadline.is_some() => link.with(|bridge, now| bridge.tick(now)),
@@ -456,14 +453,6 @@ impl Host {
         // Gone once this returns: what they hold (the stores' files) is released.
         self.tasks.abort_all();
         while self.tasks.join_next().await.is_some() {}
-        self.account.commands.close();
-        self.account.logout.close();
-        while let Ok(command) = self.account.logout.try_recv() {
-            let _ = command.result.send(Err(account::Error::Stopped));
-        }
-        while let Ok(command) = self.account.commands.try_recv() {
-            let _ = command.result.send(Err(account::Error::Stopped));
-        }
         let waiters = std::mem::take(
             &mut *self
                 .link
@@ -501,12 +490,11 @@ async fn connection(
     let report = |socket| link.with(|bridge, now| bridge.socket(conn, socket, now));
     // LG refusing the handshake, or material that cannot connect, stops the bridge until it
     // is enabled again, as the daemon's.
+    // What LG did, not what follows from it: the bridge decides (and checked the material
+    // before asking for this connection).
     let failed = |error: &io::Error| Socket::Closed {
         error: Some(error.to_string()),
-        rejected: matches!(
-            error.kind(),
-            io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
-        ),
+        rejected: error.kind() == io::ErrorKind::PermissionDenied,
     };
     let Some(material) = material else {
         return report(Socket::Closed {

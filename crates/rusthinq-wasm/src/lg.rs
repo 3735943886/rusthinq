@@ -74,7 +74,6 @@ pub(crate) struct Lg {
     firmware: Hosts,
 }
 /// Firmware hosts remembered, as the daemon's relay.
-const FIRMWARE_HOSTS: usize = 256;
 /// The longest ClientHello read, as the daemon's front door.
 const MAX_HELLO: usize = 65536;
 fn millis(now: link::Now) -> u64 {
@@ -127,8 +126,8 @@ impl Lg {
         )
         .map_err(|error| failure(error.kind, error.message))?;
         bridge.tick(now);
-        let mut firmware =
-            Hosts::new(FIRMWARE_HOSTS).map_err(|_| failure("invalid", "firmware hosts"))?;
+        let mut firmware = Hosts::new(rusthinq_cloud::firmware::CAPACITY)
+            .map_err(|_| failure("invalid", "firmware hosts"))?;
         let names = match request.get("local_names") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(names)) => names
@@ -512,29 +511,22 @@ impl Lg {
             },
             "refresh" => Command::Refresh,
             "logout" => Command::Logout,
+            "inventory" => Command::Inventory,
             "pair" => {
                 let device = device()?;
-                let appliance = known(&device).unwrap_or_default();
-                let text = |name: &str, fallback: Option<String>| -> Result<String, Failure> {
-                    match optional(request, name)? {
-                        Some(value) => Ok(value.to_owned()),
-                        None => fallback.ok_or_else(|| {
-                            failure("unknown_device", format!("`{name}` is not known yet"))
-                        }),
-                    }
-                };
+                let text = |name| optional(request, name).map(|text| text.map(str::to_owned));
                 Command::Pair(Pair {
                     incarnation: incarnation(&device)?,
-                    alias: string(request, "alias")?.to_owned(),
-                    model: text("model", appliance.model.clone())?,
-                    device_type: text("device_type", appliance.device_type.clone())?,
+                    alias: text("alias")?,
+                    model: text("model")?,
+                    device_type: text("device_type")?,
                     thinq2: match request.get("thinq2") {
-                        Some(value) => value
-                            .as_bool()
-                            .ok_or_else(|| invalid("`thinq2` must be a boolean"))?,
-                        None => appliance.thinq2.ok_or_else(|| {
-                            failure("unknown_device", "`thinq2` is not known yet")
-                        })?,
+                        Some(value) => Some(
+                            value
+                                .as_bool()
+                                .ok_or_else(|| invalid("`thinq2` must be a boolean"))?,
+                        ),
+                        None => None,
                     },
                     device,
                 })

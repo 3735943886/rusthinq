@@ -39,10 +39,38 @@ pub const NEW_PROVISIONING_DELAY: Duration = Duration::from_secs(4);
 /// Appliance compatibility grace; independent of the declared MQTT keep-alive.
 const APPLIANCE_IDLE_GRACE: Duration = Duration::from_secs(300);
 
-/// The time of day, for completeProvisioning (`mid`) and resp_timesync (`calendar`).
+/// The wall clock in ms since the Unix epoch, for completeProvisioning (`mid`) and
+/// resp_timesync ([`Sample::calendar`]).
 pub struct Sample {
     pub mid: u64,
-    pub calendar: [u8; 7],
+}
+impl Sample {
+    /// UTC `[year % 100, month0, day, hour, minute, second, weekday from Sunday]`.
+    pub fn calendar(&self) -> [u8; 7] {
+        let secs = self.mid / 1000;
+        let days = secs / 86_400;
+        let rest = secs % 86_400;
+        // Howard Hinnant's civil_from_days, for days since 1970-01-01.
+        let z = days as i64 + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        [
+            year.rem_euclid(100) as u8,
+            (month - 1) as u8,
+            day as u8,
+            (rest / 3600) as u8,
+            (rest / 60 % 60) as u8,
+            (rest % 60) as u8,
+            // 1970-01-01 was a Thursday.
+            ((days + 4) % 7) as u8,
+        ]
+    }
 }
 pub trait Clock: Send + Sync {
     fn sample(&self) -> std::io::Result<Sample>;
@@ -804,7 +832,7 @@ impl Connection {
                     return Err(Disconnect::Mqtt(MqttFailure::NotIdentified));
                 };
                 let sample = clock.sample().map_err(|_| Disconnect::Io)?;
-                let payload = json!({"did":did,"mid":sample.mid,"cmd":"resp_timesync","type":1,"data":base64::engine::general_purpose::STANDARD.encode(sample.calendar)}).to_string();
+                let payload = json!({"did":did,"mid":sample.mid,"cmd":"resp_timesync","type":1,"data":base64::engine::general_purpose::STANDARD.encode(sample.calendar())}).to_string();
                 self.steps.push_back(Step::Thinq2(thinq2::Action::Send {
                     topic: format!("lime/devices/{did}"),
                     payload: payload.into_bytes(),
