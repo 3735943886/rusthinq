@@ -21,6 +21,7 @@ for wasm_target in wasm32-unknown-unknown wasm32-wasip1; do
         cargo check -p rusthinq-scripting --no-default-features --target "$wasm_target" -j 2
         cargo check -p rusthinq-certificates --target "$wasm_target" -j 2
         cargo check -p rusthinq-broker --target "$wasm_target" -j 2
+        cargo check -p rusthinq-cloud --target "$wasm_target" -j 2
         cargo check -p rusthinq-runtime --features scripting --target "$wasm_target" -j 2
     fi
 done

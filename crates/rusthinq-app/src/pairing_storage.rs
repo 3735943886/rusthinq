@@ -1,5 +1,5 @@
 //! Durable pairing intent inventory. Callers run filesystem operations off I/O tasks.
-use rusthinq_bridge::pairing::Material;
+use rusthinq_bridge::pairing::{Material, Validate};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io, path::Path};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

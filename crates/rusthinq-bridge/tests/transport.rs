@@ -13,7 +13,7 @@ use openssl::{
     },
 };
 use rusthinq_bridge::{
-    pairing::Material,
+    pairing::{Material, Validate},
     transport::{Config, Connector, Protocol},
 };
 use rusthinq_server::certificates::Authority;

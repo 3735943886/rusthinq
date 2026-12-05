@@ -1,0 +1,124 @@
+# Sans-IO LG bridge
+
+The appliance side runs on sans-IO cores (`docs/sans-io-runtime.md`). The LG side, the bridge that
+lets the ThinQ app keep working, did not: `rusthinq-bridge` owns sockets, TLS, HTTP, timers and
+tasks itself (tokio, reqwest, tokio-openssl), so only the daemon can bridge. This moves its
+decisions into `rusthinq-cloud`, a crate with no tokio, sockets, clock, files or OpenSSL, the same
+way as the broker and the runtime: inputs and a `Duration` clock go in, bytes, requests and
+deadlines come out. `rusthinq-bridge` becomes the daemon's host of it, and a wasm host can bridge
+too.
+
+As before: keys, random numbers, the time, TLS and DNS are the host's.
+
+## What is not sans-IO yet
+
+Across the workspace, after #139–#144:
+
+| Area | Where | What it does | Plan |
+| --- | --- | --- | --- |
+| LG cloud session | `rusthinq-bridge/session.rs` | ThinQ2 MQTT client to LG and ThinQ1 RTI session, per bridged appliance | **Step 1 (done here)** |
+| LG HTTP API | `rusthinq-bridge/cloud.rs` (1,800 lines) | gateway, sign-in URL, token exchange and refresh, device list, removal, certificate OTP, pairing, notification subscription | **Step 2 (done here)** |
+| Pairing material | `rusthinq-bridge/pairing.rs` | the OTP-encrypted certificate request, the stored material's checks | **Step 2 (done here)**; keys, RSA and X.509 stay with the host |
+| Account | `rusthinq-bridge/account.rs` | login state, token renewal timer, inventory | **Step 3 (done here)**: decisions in the core; commands, admission and the store stay with the host |
+| Bridge supervision | `rusthinq-app/cloud_devices.rs` (1,100 lines) | which appliance is bridged, reconnect backoff 1–60 s, owner and stale checks, pairing checkpoints | Step 4 |
+| Bridge registry | `rusthinq-bridge/devices.rs` | registration, bind and unbind to the appliance session, downlink routing | **Step 4 (done here)** |
+| Account notifications | `rusthinq-bridge/notifications.rs` | read-only MQTT subscription to account events | **Step 5 (done here)**; the RSA identity stays with the host |
+| Firmware relay | `rusthinq-bridge/passthrough.rs`, `firmware.rs` | HTTPS relay of firmware downloads; `firmware.rs` policy is already pure | `firmware.rs` moves as is; the relay stays a host job |
+| DNS | `rusthinq-bridge/resolver.rs` | DoH or plain DNS for LG hosts (0.1 `[bridge] dns`) | Host: a wasm host uses the platform's resolver. The wire encoding can move if a host needs it |
+| Outbound TLS | `rusthinq-bridge/transport.rs` | client certificate TLS to LG, ThinQ1 TLS profile | Host |
+| External MQTT, retained cleanup, MQTT commands | `rusthinq-app/external_mqtt.rs`, `cleanup_mqtt.rs`, `retained_cleanup.rs`, `mqtt_commands.rs` | publishing to the user's broker | Daemon only: a consumer adapter, not core |
+| Management API, dashboard, backup | `rusthinq-app/management.rs`, `api.rs`, `backup.rs` | HTTP for HA, rusthinqctl and the dashboard | Daemon only |
+| Driver file watching | `rusthinq-app/driver_watch.rs` | reload on file change | Daemon only; a wasm host passes driver source |
+| Persistence formats | `pairing_storage.rs`, `cloud_account.rs`, `lifecycle_storage.rs` | file formats of pairings, account, devices | The device ledger is already the runtime's. Pairing and account records move with steps 3–4 so a wasm host can store them |
+| Observability | `rusthinq-app/observability.rs` | counters for `/api/health` | Daemon; small, could move later |
+| Tools | `rusthinq-tools` (`rusthinq-setup`, packet tools) | CLI | Out of scope |
+
+## Steps
+
+1. **Cloud sessions.** `rusthinq_cloud::session::{Thinq2, Thinq1}`: handshake, provisioning
+   (`preDeploy`, `completeProvisioning` and its ack), keepalive, partial-frame and PINGRESP
+   deadlines, LG message checks (subscription, `did`, duplicates, commands before provisioning),
+   uplink rewriting (`mid`, `kind`, own-topic uplinks), RTI `Alive`, `Mon` start and stop and the
+   saved status. A downlink stops the session until the host says it was delivered, as the
+   daemon always did. `rusthinq-bridge::session` keeps its API and drives the cores.
+2. **HTTP API.** Requests as values (method, URL, headers, body) and responses parsed by the
+   core: the gateway, OAuth, the device list and removal, the certificate OTP and pairing, the
+   notification subscription. The host signs with HMAC-SHA1, draws nonces, encrypts with the OTP
+   key and makes the requests.
+3. **Account.** Login state, renewal deadline and inventory as a state machine.
+4. **Supervision and registry.** Which appliance is bridged, the session generation, backoff,
+   the owner and stale checks, the bind between the appliance session and its cloud session.
+5. **Notifications**, then the wasm host's bridge API.
+
+Each step keeps the daemon's behaviour: its existing tests pass unchanged, and the core gets its
+own tests on a clock the test holds.
+
+## Step 1 notes
+
+- Found while moving: a retained LG publish is refused by the MQTT decoder before the session's
+  own "retained" check, so that refusal reason is never logged; the session still ends. Unchanged.
+- `openssl::sha::sha256` of a downlink (duplicate detection) became `sha2`; same digest.
+- `rusthinq-cloud` builds for `wasm32-unknown-unknown` and `wasm32-wasip1` (`scripts/check-0.2.sh`).
+
+## Step 2 notes
+
+- The flows are the old `async fn`s, moved nearly line for line. They run on
+  `rusthinq_cloud::effects`: a flow awaits an `Effect` (send a request, sleep, random bytes, the
+  time, generate a key and CSR, RSA-encrypt, check certificates), `Task::resume` hands it to the
+  host and takes the `Answer` back. No runtime and no waker: a flow moves only inside `resume`.
+  A wasm host answers the same effects from JavaScript.
+- What stays with the host: the HTTP client (HTTPS only, no redirects, no retries, 15 s, the
+  1 MB body limit), randomness, the clock, P-256 key generation and the CSR, RSA PKCS#1 v1.5
+  encryption with LG's OTP key, and X.509 checks of the material (`Check`).
+- The OAuth signature (HMAC-SHA1 with the app's fixed key) and the OTP envelope layout moved into
+  the core; the envelope test now runs both through OpenSSL and through a scripted host.
+- `Material` is the core's. The daemon checks it whole through `rusthinq_bridge::pairing::Validate`
+  (structure in the core, key and certificates in OpenSSL), so callers import that trait.
+- A flow that changes the account (`sign_in_url`, `exchange_code`, `authenticate`) runs on a copy
+  of the client and returns the copy: a discovered gateway is kept, a new account only when the
+  whole sign-in succeeded, as before.
+
+## Step 3 notes
+
+- `rusthinq_cloud::account`: the callback code check, the failure classes (credentials refused,
+  LG or the network failing, request refused), the renewal schedule on the host's clock (a tenth
+  of the lifetime early, at most a minute; transient failures back off to 5 min, refusals from
+  5 min to the token's lifetime, local errors stop) and the sign-in completion flow (exchange the
+  code, then sign in with the token).
+- The daemon keeps its command queue, the logout priority and epochs, cancellation of an owned
+  operation, the credential store and the published status: they are about tokio tasks sharing
+  one account. A wasm host runs one command at a time and needs none of that.
+- `Renewal` no longer panics if a signed-in client had no expiry; it leaves the schedule alone.
+
+## Step 4 notes
+
+- `rusthinq_cloud::bridge::Registry`: registrations fenced by incarnation and generation, the
+  bind to one appliance session (`Local`: device and session generation), disable and
+  deregistration, and the ThinQ1 downlink checks (`bound`, then `thinq1_payload`). Each change
+  returns a `Change` for the host to publish.
+- `rusthinq_bridge::devices::BridgeHandle` keeps its API: the core behind a mutex, changes on a
+  broadcast channel, and the checks only a host can make (the appliance session is live and
+  ThinQ1, the firmware relay learns the command, the send itself) in the order they always ran.
+- `Reconnect`: 1 s doubling to a minute, back to 1 s after a session that reached Ready, a
+  failure logged only when it is news. `downlink` decides where an LG command goes: withheld (a
+  ThinQ2 `ack` for an appliance whose driver acks), the ThinQ1 registry, the ThinQ2 broker, not
+  delivered (not Ready), or the session ends (not JSON).
+- What stays with the host: the supervision task per appliance, its cancellation and stop, the
+  pairing checkpoints and the account-owner check against the live client, which are tokio
+  tasks watching each other.
+- Changed wording only: a ThinQ2 command that is not JSON now ends the session with
+  "LG message is not JSON" instead of serde's message.
+
+## Step 5 notes
+
+- `rusthinq_cloud::notifications::Observer`: the read-only subscription's handshake (15 s),
+  QoS 0/1 delivery with its PUBACK after the notification, PINGREQ every 25 s and a minute's
+  read deadline. The daemon's `notifications::run` drives it; the RSA key and CSR stay in
+  OpenSSL.
+- The wasm module offers every core: `cloud_*` (sessions, flows, renewal, reconnect, routing),
+  `bridge_*` (the registry) and `notify_*`, described in `rusthinq-wasm/src/cloud.rs`. A flow's
+  effects go out as JSON and come back as answers; `effects::Task::map` lets the module keep
+  flows of different results side by side. Native tests drive the ABI as a host would.
+- Not done: a JS module that answers the effects from Node (`fetch` for HTTPS, `crypto` for
+  keys and RSA, `tls` with the pairing certificate for the session). That belongs with the first
+  wasm host that bridges.

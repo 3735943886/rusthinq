@@ -1,0 +1,1199 @@
+//! The LG HTTP/OAuth API as flows over [`crate::effects`]: gateway discovery, sign-in, token
+//! exchange and refresh, the device list, removal, the certificate OTP, pairing and the account
+//! observer's subscription. No mutation retries, credential logs or redirect forwarding.
+//!
+//! LG app identity and routing constants match anszom/rethink at
+//! 0e570698713b038ea0a25da3cc36fd97aea84813 (bridge/thinqApi.ts and bridge/oauth2.ts).
+//! https://github.com/anszom/rethink/tree/0e570698713b038ea0a25da3cc36fd97aea84813/bridge
+//!
+//! The Korean callback is the shared OAuth redirect for every country, not the account's
+//! regional API. Keep it identical for sign-in and code exchange. Regional web/auth/API
+//! endpoints come from gateway discovery using country headers. These values identify the
+//! emulated LG app; they are not user credentials.
+use crate::{
+    effects::{Io, Task},
+    pairing::{self, CertificateRequest, Check, Material},
+};
+use base64::Engine;
+use hmac::{Hmac, Mac};
+use serde_json::{Value, json};
+use std::{fmt, time::Duration};
+use url::Url;
+
+pub const GATEWAY: &str = "https://route.lgthinq.com:46030/v1/service/application/gateway-uri";
+pub const CALLBACK: &str = "https://kr.m.lgaccount.com/login/iabClose";
+pub const IOT_BASE_URL: &str = "https://common.lgthinq.com";
+pub const APP_KEY: &str = "LGAO221A02";
+pub const SERVICE_CODE: &str = "SVC202";
+const OAUTH_SIGNING_KEY: &[u8] = b"c053c2a6ddeb7ad97cb0eed0dcb31cf8";
+const APP_HEADERS: &[(&str, &str)] = &[
+    ("accept", "application/json"),
+    ("x-thinq-app-ver", "4.1.5000"),
+    ("x-thinq-app-type", "NUTS"),
+    ("x-thinq-app-level", "PRD"),
+    ("x-thinq-app-os", "ANDROID"),
+    ("x-service-code", SERVICE_CODE),
+    ("x-service-phase", "OP"),
+    ("x-origin", "app-web-ANDROID"),
+    ("x-thinq-app-logintype", "LGE"),
+    ("x-api-key", "VGhpblEyLjAgU0VSVklDRQ=="),
+];
+/// The largest request or response body.
+pub const LIMIT: usize = 1_048_576;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    InvalidInput,
+    Network,
+    Http(u16),
+    ResponseExceeded,
+    InvalidResponse,
+    Api(String),
+    NotAuthenticated,
+    Crypto,
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LG API error: {self:?}")
+    }
+}
+impl std::error::Error for Error {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Post,
+}
+/// Header names are lowercase. `x-emp-token` and `authorization` carry credentials: a host
+/// marks them sensitive and never logs them.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Headers(Vec<(String, String)>);
+impl fmt::Debug for Headers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(name, _)| name))
+            .finish()
+    }
+}
+impl Headers {
+    /// Visible ASCII, spaces and tabs only, as an HTTP header value must be. Replaces.
+    pub fn insert(&mut self, name: &str, value: &str) -> Result<(), Error> {
+        if !value
+            .bytes()
+            .all(|b| b == b'\t' || (0x20..0x7f).contains(&b))
+        {
+            return Err(Error::InvalidInput);
+        }
+        self.0.retain(|(n, _)| n != name);
+        self.0.push((name.into(), value.into()));
+        Ok(())
+    }
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(n, v)| (n.as_str(), v.as_str()))
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Request {
+    /// A fixed name for logs: the URL carries home and device IDs.
+    pub step: &'static str,
+    pub method: Method,
+    pub url: Url,
+    pub headers: Headers,
+    pub body: Option<String>,
+    /// A deadline shorter than the host's own, for this request.
+    pub timeout: Option<Duration>,
+}
+/// A response as read. A failed status wins over a failure reading its body: the host answers
+/// with what it read.
+#[derive(Clone, Debug)]
+pub struct Response {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub struct Token {
+    access: String,
+    refresh: String,
+    pub valid_until_ms: u64,
+}
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Token")
+            .field("credentials", &"<redacted>")
+            .field("valid_until_ms", &self.valid_until_ms)
+            .finish()
+    }
+}
+impl Token {
+    pub fn access_token(&self) -> &str {
+        &self.access
+    }
+    pub fn refresh_token(&self) -> &str {
+        &self.refresh
+    }
+}
+
+pub fn text(value: &str, max: usize) -> Result<(), Error> {
+    if value.is_empty() || value.len() > max || value.chars().any(char::is_control) {
+        Err(Error::InvalidInput)
+    } else {
+        Ok(())
+    }
+}
+pub fn endpoint(value: &str) -> Result<Url, Error> {
+    if value.len() > 4096 {
+        return Err(Error::InvalidResponse);
+    }
+    let url = Url::parse(value).map_err(|_| Error::InvalidResponse)?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(Error::InvalidResponse);
+    }
+    Ok(url)
+}
+pub fn append(base: &Url, path: &str) -> Result<Url, Error> {
+    Url::parse(&format!(
+        "{}/{}",
+        base.as_str().trim_end_matches('/'),
+        path.trim_start_matches('/')
+    ))
+    .map_err(|_| Error::InvalidInput)
+}
+/// A refusal code LG may send: not `0000`, short and alphanumeric.
+pub fn result_code(code: &str) -> bool {
+    code != "0000" && code.len() <= 32 && code.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+/// What the account listed when pairing started, for reading a refusal. Named fields only:
+/// entries also carry the alias, SSID, MAC addresses and appliance state.
+pub fn inventory_summary(devices: &[Value]) -> String {
+    const FIELDS: [&str; 11] = [
+        "deviceId",
+        "deviceType",
+        "modelName",
+        "platformType",
+        "online",
+        "deviceState",
+        "combinedProductYn",
+        "iotGroupDeviceYn",
+        "subDeviceCount",
+        "registrationFailCode",
+        "regDtUtc",
+    ];
+    let entries = devices.iter().take(32).map(|entry| {
+        FIELDS
+            .iter()
+            .filter_map(|field| Some((field.to_string(), entry.get(field)?.clone())))
+            .collect::<serde_json::Map<_, _>>()
+    });
+    Value::from_iter(entries.map(Value::Object)).to_string()
+}
+/// A refusal's body with anything secret-shaped hidden. OAuth is left out whole, and text that
+/// is not JSON is only kept when it holds no PEM block.
+pub fn refusal_body(step: &str, bytes: &[u8], raw: Option<&Value>) -> Option<String> {
+    const LIMIT: usize = 1024;
+    if step == "oauth" {
+        return None;
+    }
+    let text = match raw {
+        Some(raw) => {
+            let mut value = raw.clone();
+            redact(&mut value);
+            value.to_string()
+        }
+        None => {
+            let text = String::from_utf8_lossy(bytes);
+            if text.contains("BEGIN ") {
+                return None;
+            }
+            text.into_owned()
+        }
+    };
+    Some(text.chars().take(LIMIT).collect())
+}
+fn redact(value: &mut Value) {
+    const SECRET: [&str; 8] = [
+        "token", "secret", "password", "otp", "key", "cert", "csr", "cipher",
+    ];
+    match value {
+        Value::Object(map) => {
+            for (name, field) in map {
+                let name = name.to_ascii_lowercase();
+                if SECRET.iter().any(|secret| name.contains(secret)) {
+                    *field = json!("<redacted>");
+                } else {
+                    redact(field);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact),
+        Value::String(text) if text.contains("BEGIN ") => *text = "<redacted>".into(),
+        _ => {}
+    }
+}
+/// `x-lge-oauth-signature`: HMAC-SHA1 with the app's signing key, base64.
+pub fn signature(path: &str, body: Option<&str>, date: &str) -> Result<String, Error> {
+    let mut mac =
+        Hmac::<sha1::Sha1>::new_from_slice(OAUTH_SIGNING_KEY).map_err(|_| Error::Crypto)?;
+    let signed = match body {
+        Some(body) => format!("{path}?{body}\n{date}"),
+        None => format!("{path}\n{date}"),
+    };
+    mac.update(signed.as_bytes());
+    Ok(base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes()))
+}
+/// RFC 7231 date with `+0000` for `GMT`, as LG's OAuth expects.
+pub fn oauth_date(unix_ms: u64) -> String {
+    let time = std::time::UNIX_EPOCH + Duration::from_millis(unix_ms);
+    httpdate::fmt_http_date(time).replace("GMT", "+0000")
+}
+fn parse_token(raw: &Value, now_ms: u64) -> Result<Token, Error> {
+    let access = raw["access_token"].as_str().ok_or(Error::InvalidResponse)?;
+    let refresh = raw["refresh_token"]
+        .as_str()
+        .ok_or(Error::InvalidResponse)?;
+    text(access, 8192).map_err(|_| Error::InvalidResponse)?;
+    text(refresh, 8192).map_err(|_| Error::InvalidResponse)?;
+    let seconds = raw["expires_in"]
+        .as_u64()
+        .or_else(|| raw["expires_in"].as_str()?.parse().ok())
+        .filter(|s| *s > 0)
+        .ok_or(Error::InvalidResponse)?;
+    let valid_until_ms = seconds
+        .checked_mul(1000)
+        .and_then(|s| now_ms.checked_add(s))
+        .ok_or(Error::InvalidResponse)?;
+    Ok(Token {
+        access: access.into(),
+        refresh: refresh.into(),
+        valid_until_ms,
+    })
+}
+
+/// What a pair line reports, so one line is enough to read a failure.
+#[derive(Clone, Copy)]
+struct PairLog<'a> {
+    device: &'a str,
+    model: &'a str,
+    device_type: &'a str,
+    platform: &'a str,
+    listed: Option<bool>,
+    inventory: Option<&'a str>,
+}
+impl<'a> PairLog<'a> {
+    fn new(device: &'a NewDevice) -> Self {
+        Self {
+            device: &device.id,
+            model: &device.model,
+            device_type: &device.device_type,
+            platform: &device.platform,
+            listed: None,
+            inventory: None,
+        }
+    }
+    fn with_account(self, listed: bool, inventory: &'a str) -> Self {
+        Self {
+            listed: Some(listed),
+            inventory: Some(inventory),
+            ..self
+        }
+    }
+    /// `certificate_replaced`: the appliance's own certificate no longer works.
+    fn stopped(self, step: &'static str, certificate_replaced: bool) -> impl FnOnce(&Error) + 'a {
+        move |error| {
+            tracing::warn!(
+                device = self.device,
+                step,
+                ?error,
+                certificate_replaced,
+                listed = ?self.listed,
+                model = self.model,
+                device_type = self.device_type,
+                platform = self.platform,
+                inventory = ?self.inventory,
+                "LG pairing stopped"
+            )
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Gateway {
+    pub web: Url,
+    pub auth: Url,
+    pub api: Url,
+    pub thinq1: Option<Url>,
+    pub rti: Option<String>,
+}
+#[derive(Clone)]
+struct Account {
+    headers: Headers,
+    /// On the host's clock.
+    expires: Duration,
+}
+/// An appliance to register with the account.
+#[derive(Clone, Debug)]
+pub struct NewDevice {
+    pub id: String,
+    pub alias: String,
+    pub model: String,
+    pub device_type: String,
+    pub platform: String,
+    pub ciphertext: Option<String>,
+}
+/// The result of [`Client::prepare_pairing`], for [`Client::finish_pairing`].
+pub struct PreparedPairing {
+    alias: String,
+    listed: bool,
+    inventory: String,
+    step: PreparedStep,
+}
+enum PreparedStep {
+    ThinQ2(CertificateRequest),
+    ThinQ1(Material),
+}
+/// The account observer's subscription: a fresh client ID and certificate, never shared with
+/// appliances or persisted.
+pub struct Subscription {
+    pub client_id: String,
+    pub filters: Vec<String>,
+    pub material: Material,
+}
+impl fmt::Debug for Subscription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NotificationSubscription(<redacted>)")
+    }
+}
+
+/// One account's API state. Cheap to clone: a flow runs on its own copy, and a flow that
+/// changes the account returns the new state with its result.
+#[derive(Clone)]
+pub struct Client {
+    country: String,
+    headers: Headers,
+    gateway_url: Url,
+    gateway: Option<Gateway>,
+    account: Option<Account>,
+    // Routing metadata is separate from authentication headers: URL construction
+    // must never receive the account's credential-bearing state.
+    household_id: Option<String>,
+}
+/// A request whose answer is LG's JSON. LG reports some typed refusals, such as `0101`, with
+/// HTTP 400.
+async fn api_request(io: &Io, request: Request) -> Result<Value, Error> {
+    let response = io.send(request).await?;
+    let raw = serde_json::from_slice::<Value>(&response.body);
+    match (response.status, raw) {
+        (200..=299, raw) => raw.map_err(|_| Error::InvalidResponse),
+        (400, Ok(raw)) if raw["resultCode"].as_str().is_some_and(result_code) => Ok(raw),
+        (status, _) => Err(Error::Http(status)),
+    }
+}
+/// A request that needs a 2xx and JSON.
+pub(crate) async fn request(io: &Io, request: Request) -> Result<Value, Error> {
+    let response = io.send(request).await?;
+    if !(200..300).contains(&response.status) {
+        return Err(Error::Http(response.status));
+    }
+    serde_json::from_slice(&response.body).map_err(|_| Error::InvalidResponse)
+}
+/// One request that needs a 2xx and JSON, outside any account.
+pub fn fetch(request: Request) -> Task<Result<Value, Error>> {
+    Task::new(move |io| async move { self::request(&io, request).await })
+}
+/// The ThinQ2 API: a fresh message ID; reads are tried three times, mutations once.
+async fn api(
+    io: &Io,
+    step: &'static str,
+    url: Url,
+    method: Method,
+    mut headers: Headers,
+    body: Option<Value>,
+) -> Result<Value, Error> {
+    headers.insert("x-message-id", &io.nonce().await?)?;
+    headers.insert("content-type", "application/json")?;
+    let body = body.map(|v| v.to_string());
+    if body.as_ref().is_some_and(|body| body.len() > LIMIT) {
+        return Err(Error::InvalidInput);
+    }
+    let attempts = if method == Method::Get { 3 } else { 1 };
+    let mut attempt = 0;
+    let raw = loop {
+        attempt += 1;
+        let request = Request {
+            step,
+            method,
+            url: url.clone(),
+            headers: headers.clone(),
+            body: body.clone(),
+            timeout: None,
+        };
+        match api_request(io, request).await {
+            Ok(raw) => break raw,
+            Err(error)
+                if attempt < attempts
+                    && matches!(
+                        error,
+                        Error::Network | Error::InvalidResponse | Error::Http(502..=504)
+                    ) =>
+            {
+                io.sleep(Duration::from_millis(100 * attempt)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let code = raw["resultCode"].as_str().ok_or(Error::InvalidResponse)?;
+    if code != "0000" {
+        if !result_code(code) {
+            return Err(Error::InvalidResponse);
+        }
+        return Err(Error::Api(code.into()));
+    }
+    raw.get("result").cloned().ok_or(Error::InvalidResponse)
+}
+impl Client {
+    /// `client_id` is 64 random hex digits, the app installation's identity.
+    pub fn new(country: &str, client_id: &str) -> Result<Self, Error> {
+        if country.len() != 2 || !country.bytes().all(|b| b.is_ascii_uppercase()) {
+            return Err(Error::InvalidInput);
+        }
+        let mut headers = Headers::default();
+        for &(key, value) in APP_HEADERS {
+            headers.insert(key, value)?;
+        }
+        headers.insert("x-country-code", country)?;
+        headers.insert("x-language-code", &format!("en-{country}"))?;
+        headers.insert("x-client-id", client_id)?;
+        Ok(Self {
+            country: country.into(),
+            headers,
+            gateway_url: endpoint(GATEWAY)?,
+            gateway: None,
+            account: None,
+            household_id: None,
+        })
+    }
+    /// Test seam: an LG-compatible gateway.
+    pub fn with_gateway(mut self, gateway: &str) -> Result<Self, Error> {
+        self.gateway_url = endpoint(gateway)?;
+        Ok(self)
+    }
+    pub fn country(&self) -> &str {
+        &self.country
+    }
+    #[doc(hidden)]
+    pub fn gateway_mut(&mut self) -> &mut Option<Gateway> {
+        &mut self.gateway
+    }
+    #[doc(hidden)]
+    pub fn household(&self) -> Option<&str> {
+        self.household_id.as_deref()
+    }
+    #[doc(hidden)]
+    pub fn account_header(&self, name: &str) -> Option<&str> {
+        self.account.as_ref()?.headers.get(name)
+    }
+    #[doc(hidden)]
+    pub fn set_gateway_url(&mut self, url: Url) {
+        self.gateway_url = url;
+    }
+    #[doc(hidden)]
+    pub fn set_country(&mut self, country: &str) -> Result<(), Error> {
+        self.country = country.into();
+        self.headers.insert("x-country-code", country)
+    }
+    pub fn account_identity(&self) -> Option<&str> {
+        self.account.as_ref()?.headers.get("x-user-no")
+    }
+    /// On the host's clock.
+    pub fn expires_at(&self) -> Option<Duration> {
+        self.account.as_ref().map(|account| account.expires)
+    }
+    pub fn authenticated(&self, now: Duration) -> bool {
+        self.expires_at().is_some_and(|expires| now < expires)
+    }
+    pub fn logout(&mut self) {
+        self.account = None;
+        self.household_id = None;
+    }
+    async fn gateway(&mut self, io: &Io) -> Result<Gateway, Error> {
+        if let Some(gateway) = &self.gateway {
+            return Ok(gateway.clone());
+        }
+        let raw = api(
+            io,
+            "gateway",
+            self.gateway_url.clone(),
+            Method::Get,
+            self.headers.clone(),
+            None,
+        )
+        .await?;
+        let gateway = Gateway {
+            web: endpoint(
+                raw.pointer("/uris/empFrontBaseUri2")
+                    .and_then(Value::as_str)
+                    .ok_or(Error::InvalidResponse)?,
+            )?,
+            auth: endpoint(
+                raw.pointer("/uris/empOauthBaseUri")
+                    .and_then(Value::as_str)
+                    .ok_or(Error::InvalidResponse)?,
+            )?,
+            api: endpoint(raw["thinq2Uri"].as_str().ok_or(Error::InvalidResponse)?)?,
+            thinq1: raw
+                .get("thinq1Uri")
+                .map(|value| endpoint(value.as_str().ok_or(Error::InvalidResponse)?))
+                .transpose()?,
+            rti: raw
+                .get("rtiUri")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or(Error::InvalidResponse)
+                })
+                .transpose()?,
+        };
+        self.gateway = Some(gateway.clone());
+        Ok(gateway)
+    }
+    /// Runs `flow` on a copy of this client and returns the copy with the result: the gateway is
+    /// kept once discovered, the account only when the whole flow succeeded.
+    fn mutate<T, F, Fut>(&self, flow: F) -> Task<(Client, Result<T, Error>)>
+    where
+        F: FnOnce(Client, Io) -> Fut + Send + 'static,
+        Fut: Future<Output = (Client, Result<T, Error>)> + Send + 'static,
+    {
+        let client = self.clone();
+        Task::new(move |io| flow(client, io))
+    }
+    fn read<T, F, Fut>(&self, flow: F) -> Task<Result<T, Error>>
+    where
+        F: FnOnce(Client, Io) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    {
+        let client = self.clone();
+        Task::new(move |io| flow(client, io))
+    }
+    pub fn sign_in_url(&self) -> Task<(Client, Result<String, Error>)> {
+        self.mutate(|mut client, io| async move {
+            let result = async {
+                let mut url = append(&client.gateway(&io).await?.web, "signin")?;
+                url.query_pairs_mut().extend_pairs([
+                    ("callback_url", CALLBACK),
+                    ("redirect_url", CALLBACK),
+                    ("client_id", APP_KEY),
+                    ("country", &client.country),
+                    ("language", "en"),
+                    ("svc_integrated", "Y"),
+                    ("state", "signin"),
+                    ("svc_code", SERVICE_CODE),
+                ]);
+                Ok(url.into())
+            }
+            .await;
+            (client, result)
+        })
+    }
+    async fn oauth(
+        io: &Io,
+        url: Url,
+        body: Option<String>,
+        extra: &[(&'static str, String)],
+    ) -> Result<Value, Error> {
+        let (_, unix_ms) = io.now().await?;
+        let date = oauth_date(unix_ms);
+        let mut headers = Headers::default();
+        for (key, value) in [
+            ("accept", "application/json"),
+            ("x-lge-appkey", APP_KEY),
+            ("x-lge-app-os", "ANDROID"),
+            ("x-application-key", APP_KEY),
+            ("lgemp-x-app-key", APP_KEY),
+            (
+                "content-type",
+                "application/x-www-form-urlencoded;charset=UTF-8",
+            ),
+        ] {
+            headers.insert(key, value)?;
+        }
+        headers.insert("x-lge-oauth-date", &date)?;
+        headers.insert(
+            "x-lge-oauth-signature",
+            &signature(url.path(), body.as_deref(), &date)?,
+        )?;
+        for (key, value) in extra {
+            headers.insert(key, value)?;
+        }
+        if body.as_ref().is_some_and(|body| body.len() > LIMIT) {
+            return Err(Error::InvalidInput);
+        }
+        let method = if body.is_some() {
+            Method::Post
+        } else {
+            Method::Get
+        };
+        let request = Request {
+            step: "oauth",
+            method,
+            url,
+            headers,
+            body,
+            timeout: None,
+        };
+        self::request(io, request).await
+    }
+    /// `now_ms` is the wall clock the token's lifetime starts at.
+    pub fn exchange_code(&self, code: String, now_ms: u64) -> Task<(Client, Result<Token, Error>)> {
+        self.mutate(move |mut client, io| async move {
+            let result = async {
+                text(&code, 8192)?;
+                let auth = client.gateway(&io).await?.auth;
+                let sso_id = io.nonce().await?;
+                let body = url::form_urlencoded::Serializer::new(String::new())
+                    .extend_pairs([
+                        ("code", code.as_str()),
+                        ("grant_type", "authorization_code"),
+                        ("redirect_uri", CALLBACK),
+                        ("sso_id", &sso_id),
+                    ])
+                    .finish();
+                let raw = Self::oauth(
+                    &io,
+                    append(&auth, "oauth/1.0/oauth2/token")?,
+                    Some(body),
+                    &[],
+                )
+                .await?;
+                parse_token(&raw, now_ms)
+            }
+            .await;
+            (client, result)
+        })
+    }
+    /// Stage a new account and publish it atomically only after all required calls succeed.
+    pub fn authenticate(&self, refresh: String) -> Task<(Client, Result<(), Error>)> {
+        self.mutate(move |mut client, io| async move {
+            let result = client.authenticate_with(&io, &refresh).await;
+            (client, result)
+        })
+    }
+    async fn authenticate_with(&mut self, io: &Io, refresh: &str) -> Result<(), Error> {
+        text(refresh, 8192)?;
+        let gateway = self.gateway(io).await?;
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([("grant_type", "refresh_token"), ("refresh_token", refresh)])
+            .finish();
+        let raw = Self::oauth(
+            io,
+            append(&gateway.auth, "oauth/1.0/oauth2/token")?,
+            Some(body),
+            &[],
+        )
+        .await?;
+        let access = raw["access_token"].as_str().ok_or(Error::InvalidResponse)?;
+        text(access, 8192).map_err(|_| Error::InvalidResponse)?;
+        let seconds = match raw.get("expires_in") {
+            None => 3600,
+            Some(value) => value
+                .as_u64()
+                .or_else(|| value.as_str()?.parse().ok())
+                .filter(|seconds| *seconds > 0)
+                .ok_or(Error::InvalidResponse)?,
+        };
+        let (now, _) = io.now().await?;
+        let expires = now
+            .checked_add(Duration::from_secs(seconds))
+            .ok_or(Error::InvalidResponse)?;
+        let profile = Self::oauth(
+            io,
+            append(&gateway.auth, "users/profile")?,
+            None,
+            &[
+                ("authorization", format!("Bearer {access}")),
+                ("x-device-type", "M01".into()),
+                ("x-device-platform", "ADR".into()),
+            ],
+        )
+        .await?;
+        if profile["status"].as_i64() != Some(1) {
+            return Err(Error::InvalidResponse);
+        }
+        let user = profile
+            .pointer("/account/userNo")
+            .and_then(Value::as_str)
+            .ok_or(Error::InvalidResponse)?;
+        text(user, 256).map_err(|_| Error::InvalidResponse)?;
+        let mut headers = self.headers.clone();
+        headers.insert("x-user-no", user)?;
+        headers.insert("x-emp-token", access)?;
+        let mut registration = headers.clone();
+        registration.insert("x-device-type", "601")?;
+        api(
+            io,
+            "register_client",
+            append(&gateway.api, "service/users/client")?,
+            Method::Post,
+            registration,
+            None,
+        )
+        .await?;
+        let homes = api(
+            io,
+            "list_homes",
+            append(&gateway.api, "service/homes")?,
+            Method::Get,
+            headers.clone(),
+            None,
+        )
+        .await?;
+        let home = homes["item"]
+            .as_array()
+            .and_then(|homes| homes.iter().find(|home| home["currentHomeYn"] == "Y"))
+            .and_then(|home| home["homeId"].as_str())
+            .ok_or(Error::InvalidResponse)?;
+        text(home, 256).map_err(|_| Error::InvalidResponse)?;
+        if matches!(home, "." | "..") {
+            return Err(Error::InvalidResponse);
+        }
+        let (now, _) = io.now().await?;
+        if now >= expires {
+            return Err(Error::InvalidResponse);
+        }
+        self.account = Some(Account { headers, expires });
+        self.household_id = Some(home.into());
+        Ok(())
+    }
+    async fn home_url(&self, io: &Io) -> Result<Url, Error> {
+        let (now, _) = io.now().await?;
+        if !self.authenticated(now) {
+            return Err(Error::NotAuthenticated);
+        }
+        let household_id = self
+            .household_id
+            .as_deref()
+            .ok_or(Error::NotAuthenticated)?;
+        let mut url = append(
+            &self.gateway.as_ref().ok_or(Error::NotAuthenticated)?.api,
+            "service/homes",
+        )?;
+        url.path_segments_mut()
+            .map_err(|_| Error::InvalidInput)?
+            .push(household_id);
+        Ok(url)
+    }
+    fn account_headers(&self) -> Result<Headers, Error> {
+        Ok(self
+            .account
+            .as_ref()
+            .ok_or(Error::NotAuthenticated)?
+            .headers
+            .clone())
+    }
+    async fn devices(&self, io: &Io) -> Result<Vec<Value>, Error> {
+        let raw = api(
+            io,
+            "list_devices",
+            self.home_url(io).await?,
+            Method::Get,
+            self.account_headers()?,
+            None,
+        )
+        .await?;
+        let devices = raw["devices"]
+            .as_array()
+            .filter(|devices| devices.len() <= 4096)
+            .ok_or(Error::InvalidResponse)?;
+        Ok(devices.clone())
+    }
+    pub fn list_devices(&self) -> Task<Result<Vec<Value>, Error>> {
+        self.read(|client, io| async move { client.devices(&io).await })
+    }
+    /// Success requires a confirmed remote acknowledgement; never best-effort.
+    pub fn remove_device(&self, device: String) -> Task<Result<(), Error>> {
+        self.read(move |client, io| async move {
+            let mut url = client.home_url(&io).await?;
+            text(&device, 256)?;
+            url.path_segments_mut()
+                .map_err(|_| Error::InvalidInput)?
+                .push("devices")
+                .push("delete");
+            match api(
+                &io,
+                "remove_device",
+                url,
+                Method::Post,
+                client.account_headers()?,
+                Some(json!({"homeId":client.household_id,"item":[{"deviceId":device}]})),
+            )
+            .await
+            {
+                // The device is not registered, which is the outcome removal asks for.
+                Err(Error::Api(code)) if code == "0101" => {
+                    tracing::info!(device, "LG registration already absent");
+                    Ok(())
+                }
+                Ok(_) => {
+                    tracing::info!(device, "LG registration removed");
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        })
+    }
+    /// Fresh account observer identity; no certificate/client ID is persisted or shared with
+    /// devices. `route` is LG's IoT routing service, [`IOT_BASE_URL`] outside tests.
+    pub fn notification_subscription(
+        &self,
+        private_key: String,
+        csr: String,
+        route: Url,
+    ) -> Task<Result<Subscription, Error>> {
+        self.read(move |client, io| async move {
+            let mut headers = client.account_headers()?;
+            let client_id = format!("{}{}", io.nonce().await?, io.nonce().await?);
+            headers.insert("x-client-id", &client_id)?;
+            let api_url = client
+                .gateway
+                .as_ref()
+                .ok_or(Error::NotAuthenticated)?
+                .api
+                .clone();
+            let mut registration = headers.clone();
+            registration.insert("x-device-type", "601")?;
+            api(
+                &io,
+                "register_observer",
+                append(&api_url, "service/users/client")?,
+                Method::Post,
+                registration,
+                None,
+            )
+            .await?;
+            let certificate = api(
+                &io,
+                "observer_certificate",
+                append(&api_url, "service/users/client/certificate")?,
+                Method::Post,
+                headers,
+                Some(json!({"csr":csr})),
+            )
+            .await?;
+            let filters = certificate["subscriptions"]
+                .as_array()
+                .filter(|v| !v.is_empty() && v.len() <= 64)
+                .ok_or(Error::InvalidResponse)?
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .filter(|s| rusthinq_protocol::mqtt::valid_filter(s))
+                        .map(String::from)
+                        .ok_or(Error::InvalidResponse)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut headers = Headers::default();
+            headers.insert("x-country-code", &client.country)?;
+            headers.insert("x-service-phase", "OP")?;
+            let response =
+                pairing::iot(&io, "route", append(&route, "route")?, headers, None, None).await?;
+            let api = endpoint(
+                response["apiServer"]
+                    .as_str()
+                    .ok_or(Error::InvalidResponse)?,
+            )?;
+            let mut ca_url = append(&api, "route/certificate")?;
+            ca_url.query_pairs_mut().append_pair("name", "aws-iot");
+            let ca = pairing::iot(
+                &io,
+                "route_certificate",
+                ca_url,
+                Headers::default(),
+                None,
+                None,
+            )
+            .await?;
+            let material = Material::ThinQ2 {
+                country: client.country.clone(),
+                api_server: api.to_string(),
+                mqtt_server: response["mqttServer"]
+                    .as_str()
+                    .ok_or(Error::InvalidResponse)?
+                    .into(),
+                ca_certificate: ca["certificatePem"]
+                    .as_str()
+                    .ok_or(Error::InvalidResponse)?
+                    .into(),
+                private_key,
+                certificate: certificate["certificatePem"]
+                    .as_str()
+                    .ok_or(Error::InvalidResponse)?
+                    .into(),
+                pub_topic: "observer/unused".into(),
+                prov_topic: "observer/unused".into(),
+                sub_topic: filters[0].clone(),
+            };
+            material.check_structure()?;
+            io.verify(Check::Material(material.clone(), true)).await?;
+            Ok(Subscription {
+                client_id,
+                filters,
+                material,
+            })
+        })
+    }
+    async fn otp(&self, io: &Io) -> Result<(String, String), Error> {
+        let (now, _) = io.now().await?;
+        if !self.authenticated(now) {
+            return Err(Error::NotAuthenticated);
+        }
+        let headers = self.account_headers()?;
+        let api_url = &self.gateway.as_ref().ok_or(Error::NotAuthenticated)?.api;
+        let raw = api(
+            io,
+            "otp_certificate",
+            append(api_url, "service/devices/otp/certificate")?,
+            Method::Post,
+            headers,
+            Some(json!({})),
+        )
+        .await?;
+        let otp = raw["otp"].as_str().ok_or(Error::InvalidResponse)?;
+        let key = raw["publicKey"].as_str().ok_or(Error::InvalidResponse)?;
+        text(otp, 8192).map_err(|_| Error::InvalidResponse)?;
+        // LG sends a multi-line PEM; encryption parses it before any use.
+        if key.is_empty() || key.len() > 65536 {
+            return Err(Error::InvalidResponse);
+        }
+        Ok((otp.into(), key.into()))
+    }
+    pub fn certificate_otp(&self) -> Task<Result<(String, String), Error>> {
+        self.read(|client, io| async move { client.otp(&io).await })
+    }
+    /// Read what pairing needs. This changes nothing on the appliance or the account, so a
+    /// failure here leaves nothing to reconcile. `route` as for the observer.
+    pub fn prepare_pairing(
+        &self,
+        device: NewDevice,
+        route: Url,
+    ) -> Task<Result<PreparedPairing, Error>> {
+        self.read(move |client, io| async move {
+            let devices = client
+                .devices(&io)
+                .await
+                .inspect_err(PairLog::new(&device).stopped("list_devices", false))?;
+            let registered = devices.iter().find(|entry| entry["deviceId"] == device.id);
+            let alias = registered
+                .and_then(|entry| entry["alias"].as_str())
+                .unwrap_or(&device.alias)
+                .to_owned();
+            let listed = registered.is_some();
+            let inventory = inventory_summary(&devices);
+            let log = PairLog::new(&device).with_account(listed, &inventory);
+            let step = match device.platform.as_str() {
+                "thinq2" => {
+                    let (otp, key) = client
+                        .otp(&io)
+                        .await
+                        .inspect_err(log.stopped("otp_certificate", false))?;
+                    PreparedStep::ThinQ2(
+                        pairing::prepare_at(&io, route, &client.country, &device.id, &otp, &key)
+                            .await
+                            .inspect_err(log.stopped("route", false))?,
+                    )
+                }
+                "thinq1" => {
+                    let gateway = client.gateway.as_ref().ok_or(Error::NotAuthenticated)?;
+                    let mut http = gateway.thinq1.clone().ok_or(Error::InvalidResponse)?;
+                    if let Some(path) = http.path().strip_suffix("/api") {
+                        let path = path.to_owned();
+                        http.set_path(&path);
+                    }
+                    let material = Material::ThinQ1 {
+                        http_server: http.into(),
+                        rti_server: gateway.rti.clone().ok_or(Error::InvalidResponse)?,
+                    };
+                    material.check_structure()?;
+                    PreparedStep::ThinQ1(material)
+                }
+                _ => return Err(Error::InvalidInput),
+            };
+            Ok(PreparedPairing {
+                alias,
+                listed,
+                inventory,
+                step,
+            })
+        })
+    }
+    /// Pair and register without deleting an existing appliance or changing its alias. From the
+    /// first request on, the outcome can be unknown: the caller records its intent before this.
+    pub fn finish_pairing(
+        &self,
+        device: NewDevice,
+        prepared: PreparedPairing,
+    ) -> Task<Result<Material, Error>> {
+        self.read(move |client, io| async move {
+            let device = NewDevice {
+                alias: prepared.alias.clone(),
+                ..device
+            };
+            let log = PairLog::new(&device).with_account(prepared.listed, &prepared.inventory);
+            match prepared.step {
+                PreparedStep::ThinQ2(request) => {
+                    let paired = pairing::request_certificate(&io, &device.id, request)
+                        .await
+                        .inspect_err(log.stopped("device_certificate", false))?;
+                    client
+                        .register_paired(
+                            &io,
+                            NewDevice {
+                                ciphertext: Some(paired.registration_ciphertext.clone()),
+                                ..device.clone()
+                            },
+                            prepared.listed,
+                            &prepared.inventory,
+                        )
+                        .await
+                        .inspect_err(log.stopped("add_device", true))?;
+                    Ok(paired.material)
+                }
+                PreparedStep::ThinQ1(material) => {
+                    client
+                        .add(
+                            &io,
+                            NewDevice {
+                                ciphertext: None,
+                                ..device.clone()
+                            },
+                        )
+                        .await
+                        .inspect_err(log.stopped("add_device", false))?;
+                    Ok(material)
+                }
+            }
+        })
+    }
+    /// WashTower units are reported to refuse with `0005` where other appliances get `0125`.
+    /// The new certificate has already replaced the appliance's own, so a device the home lists
+    /// keeps it. For an unlisted device nothing shows it is registered, so the refusal stands.
+    async fn register_paired(
+        &self,
+        io: &Io,
+        device: NewDevice,
+        listed: bool,
+        inventory: &str,
+    ) -> Result<(), Error> {
+        let log_device = device.clone();
+        let log = PairLog::new(&log_device).with_account(listed, inventory);
+        match self.add(io, device).await {
+            Err(Error::Api(code)) if listed && code == "0005" => {
+                tracing::warn!(
+                    device = log.device,
+                    model = log.model,
+                    device_type = log.device_type,
+                    platform = log.platform,
+                    inventory,
+                    "LG refused a listed device with 0005; keeping pairing"
+                );
+                Ok(())
+            }
+            result => result.map(|_| ()),
+        }
+    }
+    async fn add(&self, io: &Io, device: NewDevice) -> Result<Value, Error> {
+        for value in [
+            &device.id,
+            &device.alias,
+            &device.model,
+            &device.device_type,
+            &device.platform,
+        ] {
+            text(value, 256)?;
+        }
+        let headers = self.account_headers()?;
+        let mut url = self.home_url(io).await?;
+        url.path_segments_mut()
+            .map_err(|_| Error::InvalidInput)?
+            .push("devices");
+        let mut body = json!({"deviceId":device.id,"countryCode":self.country,"deviceType":device.device_type,"modelName":device.model,"aliasPrefix":device.alias,"platformType":device.platform,"initDevice":false});
+        if let Some(ciphertext) = &device.ciphertext {
+            text(ciphertext, 65536)?;
+            body["ciphertext"] = json!(ciphertext);
+        }
+        match api(io, "add_device", url, Method::Post, headers, Some(body)).await {
+            Err(Error::Api(code)) if code == "0125" => Ok(Value::Null),
+            result => result,
+        }
+    }
+    pub fn register_paired_device(
+        &self,
+        device: NewDevice,
+        listed: bool,
+        inventory: String,
+    ) -> Task<Result<(), Error>> {
+        self.read(move |client, io| async move {
+            client
+                .register_paired(&io, device, listed, &inventory)
+                .await
+        })
+    }
+    pub fn add_device(&self, device: NewDevice) -> Task<Result<Value, Error>> {
+        self.read(move |client, io| async move { client.add(&io, device).await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn signing_tokens_and_secret_redaction() {
+        assert_eq!(
+            signature(
+                "/oauth/1.0/oauth2/token",
+                Some("grant_type=refresh_token&refresh_token=a%26b"),
+                "Mon, 01 Jan 2020 00:00:00 +0000"
+            )
+            .unwrap(),
+            "kRmVgswSIYjg5z5yEDm3Jz+eN5o="
+        );
+        assert_eq!(
+            oauth_date(1_577_836_800_000),
+            "Wed, 01 Jan 2020 00:00:00 +0000"
+        );
+        for expiry in [json!(3600), json!("3600")] {
+            let token=parse_token(&json!({"access_token":"private-access","refresh_token":"private-refresh","expires_in":expiry}),1000).unwrap();
+            assert_eq!(token.valid_until_ms, 3_601_000);
+            assert_eq!(token.access_token(), "private-access");
+            assert_eq!(token.refresh_token(), "private-refresh");
+            assert!(!format!("{token:?}").contains("private"));
+        }
+        for raw in [
+            json!({}),
+            json!({"access_token":"a","refresh_token":"r","expires_in":0}),
+            json!({"access_token":"a","refresh_token":"r","expires_in":u64::MAX}),
+        ] {
+            assert!(parse_token(&raw, 0).is_err());
+        }
+    }
+    #[test]
+    fn headers_replace_and_refuse_control_characters() {
+        let mut headers = Headers::default();
+        headers.insert("a", "1").unwrap();
+        headers.insert("a", "2").unwrap();
+        assert_eq!(headers.iter().collect::<Vec<_>>(), [("a", "2")]);
+        assert_eq!(headers.insert("b", "x\ny"), Err(Error::InvalidInput));
+        assert!(!format!("{headers:?}").contains('2'));
+    }
+}

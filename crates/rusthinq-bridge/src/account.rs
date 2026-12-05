@@ -1,17 +1,15 @@
-//! L4 owns LG authentication, renewal, retry classification and cancellation.
+//! The daemon's account owner: commands, their admission and cancellation, the credential
+//! store and the renewal timer. What is decided (the callback code, failure classes, when to
+//! renew, sign-in) is `rusthinq_cloud::account`'s.
 use crate::cloud::Client;
-use serde::{Deserialize, Serialize};
+pub use rusthinq_cloud::account::{Credentials, Error};
+use rusthinq_cloud::account::{Renewal, classify as remote, code};
+use serde::Serialize;
 use std::{
     io,
     sync::{Arc, Mutex},
 };
 use tokio::sync::{mpsc, oneshot, watch};
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Credentials {
-    pub country: String,
-    pub refresh: String,
-}
 /// Storage is supplied by L6; L4 owns network policy, not checkpoint files.
 pub trait CredentialStore: Send + Sync {
     fn credentials(&self) -> Option<Credentials>;
@@ -31,25 +29,6 @@ pub struct Status {
     #[serde(skip)]
     expires: Option<tokio::time::Instant>,
 }
-#[derive(Debug)]
-pub enum Error {
-    Busy,
-    Stopped,
-    InvalidInput,
-    Unavailable,
-    /// The LG error behind each remote outcome, so status and logs can say what LG answered.
-    Remote(crate::cloud::Error),
-    Storage,
-    Cancelled,
-    Authentication(crate::cloud::Error),
-    Rejected(crate::cloud::Error),
-}
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "cloud account: {self:?}")
-    }
-}
-impl std::error::Error for Error {}
 enum Action {
     Login(String),
     Complete(String),
@@ -270,32 +249,6 @@ impl Handle {
         self.request(Action::Logout).await
     }
 }
-fn code(url: &str) -> Result<String, Error> {
-    if url.len() > 16384 {
-        return Err(Error::InvalidInput);
-    }
-    let url = url::Url::parse(url).map_err(|_| Error::InvalidInput)?;
-    if url.scheme() != "https"
-        || url.host_str() != Some("kr.m.lgaccount.com")
-        || url.path() != "/login/iabClose"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(Error::InvalidInput);
-    }
-    let mut codes = url.query_pairs().filter(|(key, _)| key == "code");
-    let value = codes.next().ok_or(Error::InvalidInput)?.1.into_owned();
-    if codes.next().is_some()
-        || value.is_empty()
-        || value.len() > 8192
-        || value.chars().any(char::is_control)
-    {
-        return Err(Error::InvalidInput);
-    }
-    Ok(value)
-}
 async fn owned_operation<T>(
     operation: impl std::future::Future<Output = Result<T, Error>>,
     stop: &mut watch::Receiver<bool>,
@@ -309,61 +262,6 @@ async fn owned_operation<T>(
         return Err(Error::Cancelled);
     }
     tokio::select! {biased; _=stop.changed()=>Err(Error::Stopped),_=cancelled.changed()=>Err(Error::Cancelled),result=operation=>result}
-}
-fn remote(error: crate::cloud::Error) -> Error {
-    use crate::cloud::Error as Cloud;
-    match error {
-        Cloud::Http(401 | 403) => Error::Authentication(error),
-        Cloud::Network | Cloud::InvalidResponse | Cloud::Http(408 | 429 | 500..=599) => {
-            Error::Remote(error)
-        }
-        _ => Error::Rejected(error),
-    }
-}
-
-/// Seconds between renewal retries after a transient failure, at most; a refusal starts here.
-const RETRY_CAP: u64 = 300;
-struct Renewal {
-    next: Option<tokio::time::Instant>,
-    delay: u64,
-    /// The lifetime of the last token, the normal renewal period.
-    period: Option<std::time::Duration>,
-}
-impl Renewal {
-    fn new(stored: bool) -> Self {
-        Self {
-            next: stored.then(tokio::time::Instant::now),
-            delay: 1,
-            period: None,
-        }
-    }
-    fn succeeded(&mut self, expires: tokio::time::Instant) {
-        let now = tokio::time::Instant::now();
-        let remaining = expires.saturating_duration_since(now);
-        let margin = (remaining / 10).min(std::time::Duration::from_secs(60));
-        self.next = Some(now + remaining - margin);
-        self.delay = 1;
-        self.period = Some(remaining);
-    }
-    /// A network or server failure retries within seconds. LG refusing the token, which it
-    /// also does transiently, retries from RETRY_CAP and backs off to the token's lifetime, so
-    /// one refusal does not end the account until someone logs in again. Local errors stop.
-    fn failed(&mut self, error: &Error) {
-        let (delay, cap) = match error {
-            Error::Remote(_) => (self.delay.min(RETRY_CAP), RETRY_CAP),
-            Error::Authentication(_) | Error::Rejected(_) => (
-                self.delay.max(RETRY_CAP),
-                self.period
-                    .map_or(RETRY_CAP, |p| p.as_secs().max(RETRY_CAP)),
-            ),
-            _ => {
-                self.next = None;
-                return;
-            }
-        };
-        self.next = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(delay));
-        self.delay = (delay * 2).min(cap);
-    }
 }
 impl Runtime {
     async fn save(&self, credentials: Option<Credentials>) -> Result<(), Error> {
@@ -403,9 +301,15 @@ impl Runtime {
     pub async fn run(mut self, mut stop: watch::Receiver<bool>) -> io::Result<()> {
         let mut active = None;
         let mut pending = None;
-        let mut renewal = Renewal::new(self.credentials().is_some());
+        let clock = tokio::time::Instant::now();
+        let now = || clock.elapsed();
+        let mut renewal = Renewal::new(self.credentials().is_some(), now());
+        let succeeded = |renewal: &mut Renewal, expires: tokio::time::Instant| {
+            let remaining = expires.saturating_duration_since(tokio::time::Instant::now());
+            renewal.succeeded(remaining, now());
+        };
         while !*stop.borrow() {
-            let due = renewal.next.unwrap_or_else(|| {
+            let due = renewal.next.map(|next| clock + next).unwrap_or_else(|| {
                 tokio::time::Instant::now() + std::time::Duration::from_secs(86400)
             });
             let command = tokio::select! {biased;
@@ -458,16 +362,11 @@ impl Runtime {
                                     .map_err(|_| Error::InvalidInput)?
                                     .as_millis();
                                 let token = client
-                                    .exchange_code(
-                                        &code,
+                                    .complete_sign_in(
+                                        code,
                                         now.try_into().map_err(|_| Error::InvalidInput)?,
                                     )
-                                    .await
-                                    .map_err(remote)?;
-                                client
-                                    .authenticate(token.refresh_token())
-                                    .await
-                                    .map_err(remote)?;
+                                    .await?;
                                 Ok((
                                     serde_json::json!({"ok":true}),
                                     Some((
@@ -517,11 +416,9 @@ impl Runtime {
                                     if command.epoch != *self.epoch.borrow() {
                                         Err(Error::Cancelled)
                                     } else {
-                                        renewal.succeeded(
-                                            client
-                                                .expires_at()
-                                                .expect("authenticated client has expiry"),
-                                        );
+                                        if let Some(expires) = client.expires_at() {
+                                            succeeded(&mut renewal, expires);
+                                        }
                                         active = Some(client);
                                         Ok(reply)
                                     }
@@ -538,11 +435,11 @@ impl Runtime {
                 match &result {
                     Ok(_) => {
                         if let Some(expires) = active.as_ref().and_then(Client::expires_at) {
-                            renewal.succeeded(expires);
+                            succeeded(&mut renewal, expires);
                         }
                     }
                     Err(error) => {
-                        renewal.failed(error);
+                        renewal.failed(error, now());
                         if matches!(error, Error::Authentication(_)) {
                             active = None;
                         }
@@ -588,73 +485,9 @@ mod tests {
             })
         }
     }
-    #[test]
-    fn callback_validation_rejects_ambiguous_and_foreign_codes() {
-        assert_eq!(
-            code("https://kr.m.lgaccount.com/login/iabClose?code=a%26b").unwrap(),
-            "a&b"
-        );
-        for url in [
-            "https://evil.example/login/iabClose?code=secret",
-            "https://kr.m.lgaccount.com/login/iabClose?code=a&code=b",
-            "http://kr.m.lgaccount.com/login/iabClose?code=a",
-            "https://kr.m.lgaccount.com/login/iabClose?code=",
-            "https://kr.m.lgaccount.com/login/iabClose?code=a#fragment",
-        ] {
-            assert!(code(url).is_err());
-        }
-    }
     #[tokio::test(start_paused = true)]
-    async fn renewal_precedes_expiry_and_refusals_retry_slowly_while_local_errors_stop() {
+    async fn status_stops_reporting_a_login_once_its_token_expires() {
         let now = tokio::time::Instant::now();
-        let mut renewal = Renewal::new(true);
-        assert_eq!(renewal.next, Some(now));
-        renewal.succeeded(now + std::time::Duration::from_secs(3600));
-        assert_eq!(
-            renewal.next,
-            Some(now + std::time::Duration::from_secs(3540))
-        );
-        renewal.succeeded(now + std::time::Duration::from_secs(30));
-        assert_eq!(renewal.next, Some(now + std::time::Duration::from_secs(27)));
-        let remote = || Error::Remote(crate::cloud::Error::Network);
-        for delay in [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300] {
-            renewal.failed(&remote());
-            assert_eq!(
-                renewal.next,
-                Some(now + std::time::Duration::from_secs(delay))
-            );
-        }
-        // A refusal retries from five minutes, backing off to the token's lifetime.
-        renewal.succeeded(now + std::time::Duration::from_secs(3600));
-        for delay in [300, 600, 1200, 2400, 3600, 3600] {
-            renewal.failed(&Error::Rejected(crate::cloud::Error::Http(400)));
-            assert_eq!(
-                renewal.next,
-                Some(now + std::time::Duration::from_secs(delay))
-            );
-        }
-        renewal.failed(&Error::Authentication(crate::cloud::Error::Http(401)));
-        assert_eq!(
-            renewal.next,
-            Some(now + std::time::Duration::from_secs(3600))
-        );
-        // A network failure after refusals retries within RETRY_CAP again.
-        renewal.failed(&remote());
-        assert_eq!(
-            renewal.next,
-            Some(now + std::time::Duration::from_secs(300))
-        );
-        renewal.failed(&Error::Storage);
-        assert!(renewal.next.is_none());
-        renewal.succeeded(now + std::time::Duration::from_secs(600));
-        renewal.failed(&remote());
-        assert_eq!(renewal.next, Some(now + std::time::Duration::from_secs(1)));
-        // Without a token lifetime yet, a refusal retries every five minutes.
-        let mut fresh = Renewal::new(true);
-        for _ in 0..3 {
-            fresh.failed(&Error::Rejected(crate::cloud::Error::Api("0110".into())));
-            assert_eq!(fresh.next, Some(now + std::time::Duration::from_secs(300)));
-        }
         let (commands, _) = mpsc::channel(1);
         let (logout, _) = mpsc::channel(1);
         let (epoch, _) = watch::channel(0);

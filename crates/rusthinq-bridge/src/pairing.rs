@@ -1,5 +1,6 @@
-//! LG pairing material and bounded native EC/CSR/OTP operations; no subprocesses.
-use crate::cloud::{Client, Error, append, endpoint};
+//! LG pairing material: the core's, checked here with OpenSSL. Key generation, the CSR and the
+//! OTP encryption the core's pairing flow asks for are done here too; no subprocesses.
+use crate::cloud::Error;
 use base64::Engine;
 use openssl::{
     ec::{EcGroup, EcKey},
@@ -8,72 +9,9 @@ use openssl::{
     rsa::Padding,
     x509::{X509, X509NameBuilder, X509Req},
 };
-use reqwest::{Method, header::HeaderMap};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use std::{fmt, time::Duration};
-use url::Url;
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "platform", rename_all = "lowercase", deny_unknown_fields)]
-pub enum Material {
-    ThinQ1 {
-        http_server: String,
-        rti_server: String,
-    },
-    ThinQ2 {
-        country: String,
-        api_server: String,
-        mqtt_server: String,
-        ca_certificate: String,
-        private_key: String,
-        certificate: String,
-        pub_topic: String,
-        prov_topic: String,
-        sub_topic: String,
-    },
-}
-impl fmt::Debug for Material {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PairingMaterial(<redacted>)")
-    }
-}
-pub(crate) fn service(value: &str) -> Result<Url, Error> {
-    if value.len() > 4096 {
-        return Err(Error::InvalidResponse);
-    }
-    let value = if value.contains("://") {
-        value.to_owned()
-    } else {
-        format!("ssl://{value}")
-    };
-    let url = Url::parse(&value).map_err(|_| Error::InvalidResponse)?;
-    if !matches!(url.scheme(), "ssl" | "mqtts")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || !matches!(url.path(), "" | "/")
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.port() == Some(0)
-    {
-        return Err(Error::InvalidResponse);
-    }
-    Ok(url)
-}
-fn topic(value: &str, filter: bool) -> Result<(), Error> {
-    if value.is_empty()
-        || value.len() > 1024
-        || value.chars().any(char::is_control)
-        || if filter {
-            !rusthinq_protocol::mqtt::valid_filter(value)
-        } else {
-            value.contains(['#', '+'])
-        }
-    {
-        return Err(Error::InvalidResponse);
-    }
-    Ok(())
-}
+use rusthinq_cloud::effects::KeyPair;
+pub use rusthinq_cloud::pairing::{Check, Material, service, topic};
+
 fn certificates(value: &str) -> Result<Vec<X509>, Error> {
     if value.len() > 65536 {
         return Err(Error::InvalidResponse);
@@ -118,57 +56,40 @@ fn identity(key: &str, leaf: &str, ca: &str, current: bool) -> Result<(), Error>
     }
     Ok(())
 }
-impl Material {
-    /// Revalidate deserialized material before any credential is installed in a transport.
-    pub fn validate(&self) -> Result<(), Error> {
-        self.check(true)
-    }
-    /// Structural recovery preserves expired credentials for explicit re-pairing.
-    pub fn validate_stored(&self) -> Result<(), Error> {
-        self.check(false)
-    }
-    fn check(&self, current: bool) -> Result<(), Error> {
-        match self {
-            Self::ThinQ1 {
-                http_server,
-                rti_server,
-            } => {
-                endpoint(http_server)?;
-                service(rti_server)?;
-            }
-            Self::ThinQ2 {
-                country,
-                api_server,
-                mqtt_server,
-                ca_certificate,
+/// The checks the core leaves to X.509 and key parsing.
+pub(crate) fn verify(check: &Check) -> Result<(), Error> {
+    match check {
+        Check::Certificates(pem) => certificates(pem).map(|_| ()),
+        Check::Material(Material::ThinQ1 { .. }, _) => Ok(()),
+        Check::Material(
+            Material::ThinQ2 {
                 private_key,
                 certificate,
-                pub_topic,
-                prov_topic,
-                sub_topic,
-            } => {
-                if country.len() != 2 || !country.bytes().all(|b| b.is_ascii_uppercase()) {
-                    return Err(Error::InvalidResponse);
-                }
-                endpoint(api_server)?;
-                service(mqtt_server)?;
-                topic(pub_topic, false)?;
-                topic(prov_topic, false)?;
-                topic(sub_topic, true)?;
-                identity(private_key, certificate, ca_certificate, current)?;
-            }
-        };
-        Ok(())
+                ca_certificate,
+                ..
+            },
+            current,
+        ) => identity(private_key, certificate, ca_certificate, *current),
     }
 }
-struct Crypto {
-    private: String,
-    public: String,
-    csr: String,
-    certificate_ciphertext: String,
-    registration_ciphertext: String,
+/// Material is checked whole before any credential is installed in a transport.
+pub trait Validate {
+    /// Revalidate deserialized material before any credential is installed in a transport.
+    fn validate(&self) -> Result<(), Error>;
+    /// Structural recovery preserves expired credentials for explicit re-pairing.
+    fn validate_stored(&self) -> Result<(), Error>;
 }
-fn encrypt(key: &str, plain: &[u8]) -> Result<Vec<u8>, Error> {
+impl Validate for Material {
+    fn validate(&self) -> Result<(), Error> {
+        self.check_structure()?;
+        verify(&Check::Material(self.clone(), true))
+    }
+    fn validate_stored(&self) -> Result<(), Error> {
+        self.check_structure()?;
+        verify(&Check::Material(self.clone(), false))
+    }
+}
+pub(crate) fn encrypt(key: &str, plain: &[u8]) -> Result<Vec<u8>, Error> {
     if key.len() > 8192 {
         return Err(Error::InvalidInput);
     }
@@ -192,16 +113,8 @@ fn encrypt(key: &str, plain: &[u8]) -> Result<Vec<u8>, Error> {
     ciphertext.truncate(n);
     Ok(ciphertext)
 }
-fn prepare(id: &str, otp: &str, key: &str) -> Result<Crypto, Error> {
-    if id.is_empty()
-        || id.len() > 256
-        || id.chars().any(char::is_control)
-        || otp.is_empty()
-        || otp.len() > 397
-        || otp.chars().any(char::is_control)
-    {
-        return Err(Error::InvalidInput);
-    }
+/// A P-256 key and its CSR for `CN=*.clip.com, O=LGE, C=KR`.
+pub(crate) fn generate() -> Result<KeyPair, Error> {
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).map_err(|_| Error::Crypto)?;
     let private: PKey<Private> =
         PKey::from_ec_key(EcKey::generate(&group).map_err(|_| Error::Crypto)?)
@@ -220,20 +133,7 @@ fn prepare(id: &str, otp: &str, key: &str) -> Result<Crypto, Error> {
         .map_err(|_| Error::Crypto)?;
     let csr = String::from_utf8(csr.build().to_pem().map_err(|_| Error::Crypto)?)
         .map_err(|_| Error::Crypto)?;
-    let mut nonce = [0; 8];
-    openssl::rand::rand_bytes(&mut nonce).map_err(|_| Error::Crypto)?;
-    let mut plain = nonce.to_vec();
-    plain.extend_from_slice(otp.as_bytes());
-    for text in [id, csr.as_str(), public.as_str()] {
-        plain.extend_from_slice(&openssl::sha::sha256(text.as_bytes()));
-    }
-    let certificate_ciphertext =
-        base64::engine::general_purpose::STANDARD.encode(encrypt(key, &plain)?);
-    let mut plain = nonce.to_vec();
-    plain.extend_from_slice(&openssl::sha::sha256(id.as_bytes()));
-    let registration_ciphertext =
-        base64::engine::general_purpose::STANDARD.encode(encrypt(key, &plain)?);
-    Ok(Crypto {
+    Ok(KeyPair {
         private: String::from_utf8(
             private
                 .private_key_to_pem_pkcs8()
@@ -242,174 +142,25 @@ fn prepare(id: &str, otp: &str, key: &str) -> Result<Crypto, Error> {
         .map_err(|_| Error::Crypto)?,
         public,
         csr,
-        certificate_ciphertext,
-        registration_ciphertext,
-    })
-}
-pub(crate) struct ResultMaterial {
-    pub material: Material,
-    pub registration_ciphertext: String,
-}
-pub(crate) async fn iot(
-    client: &Client,
-    step: &'static str,
-    url: Url,
-    headers: HeaderMap,
-    body: Option<Value>,
-) -> Result<Value, Error> {
-    let raw = client
-        .request(
-            step,
-            url,
-            if body.is_some() {
-                Method::POST
-            } else {
-                Method::GET
-            },
-            headers,
-            body.map(|body| body.to_string()),
-        )
-        .await?;
-    if let Some(code) = raw.get("resultCode")
-        && code != "0000"
-    {
-        return Err(match code.as_str() {
-            Some(code) if crate::cloud::result_code(code) => Error::Api(code.into()),
-            _ => Error::InvalidResponse,
-        });
-    }
-    Ok(raw.get("result").cloned().unwrap_or(raw))
-}
-/// Everything read before the request that issues a certificate. LG invalidates the appliance's
-/// own certificate when it issues a new one, so up to here nothing has changed.
-pub(crate) struct CertificateRequest {
-    crypto: Crypto,
-    country: String,
-    otp: String,
-    api: Url,
-    mqtt: String,
-    ca: String,
-}
-pub(crate) async fn prepare_at(
-    client: &Client,
-    route: Url,
-    country: &str,
-    id: &str,
-    otp: &str,
-    key: &str,
-) -> Result<CertificateRequest, Error> {
-    let crypto = prepare(id, otp, key)?;
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "x-country-code",
-        country.parse().map_err(|_| Error::InvalidInput)?,
-    );
-    headers.insert("x-service-phase", "OP".parse().expect("constant"));
-    let route = tokio::time::timeout(
-        Duration::from_secs(5),
-        iot(client, "route", append(&route, "route")?, headers, None),
-    )
-    .await
-    .map_err(|_| Error::Network)??;
-    let api = endpoint(route["apiServer"].as_str().ok_or(Error::InvalidResponse)?)?;
-    let mqtt = route["mqttServer"]
-        .as_str()
-        .ok_or(Error::InvalidResponse)?
-        .to_owned();
-    service(&mqtt)?;
-    let mut ca_url = append(&api, "route/certificate")?;
-    ca_url.query_pairs_mut().append_pair("name", "aws-iot");
-    let ca = iot(client, "route_certificate", ca_url, HeaderMap::new(), None).await?;
-    let ca = ca["certificatePem"]
-        .as_str()
-        .ok_or(Error::InvalidResponse)?
-        .to_owned();
-    certificates(&ca)?;
-    Ok(CertificateRequest {
-        crypto,
-        country: country.into(),
-        otp: otp.into(),
-        api,
-        mqtt,
-        ca,
-    })
-}
-pub(crate) async fn request_certificate(
-    client: &Client,
-    id: &str,
-    request: CertificateRequest,
-) -> Result<ResultMaterial, Error> {
-    let CertificateRequest {
-        crypto,
-        country,
-        otp,
-        api,
-        mqtt,
-        ca,
-    } = request;
-    let mut certificate_url = api.clone();
-    certificate_url
-        .path_segments_mut()
-        .map_err(|_| Error::InvalidResponse)?
-        .pop_if_empty()
-        .push("device")
-        .push(id)
-        .push("certificate");
-    let mut headers = HeaderMap::new();
-    headers.insert("x-provide-type", "immediate".parse().expect("constant"));
-    headers.insert(
-        "content-type",
-        "application/json".parse().expect("constant"),
-    );
-    let result=iot(client,"device_certificate",certificate_url,headers,Some(json!({"otp":otp,"csr":crypto.csr,"publickey":crypto.public,"ciphertext":crypto.certificate_ciphertext}))).await?;
-    // Only `message` and `provisioning` are used; the rest would show topics the bridge never reads.
-    tracing::info!(
-        device = id,
-        publication = %result["publication"],
-        subscription = %result["subscription"],
-        "LG issued a device certificate"
-    );
-    let material = Material::ThinQ2 {
-        country,
-        api_server: api.into(),
-        mqtt_server: mqtt,
-        ca_certificate: ca,
-        private_key: crypto.private,
-        certificate: result["certificatePem"]
-            .as_str()
-            .ok_or(Error::InvalidResponse)?
-            .into(),
-        pub_topic: result
-            .pointer("/publication/message")
-            .and_then(Value::as_str)
-            .ok_or(Error::InvalidResponse)?
-            .into(),
-        prov_topic: result
-            .pointer("/publication/provisioning")
-            .and_then(Value::as_str)
-            .ok_or(Error::InvalidResponse)?
-            .into(),
-        sub_topic: result
-            .pointer("/subscription/message")
-            .and_then(Value::as_str)
-            .ok_or(Error::InvalidResponse)?
-            .into(),
-    };
-    material.validate()?;
-    Ok(ResultMaterial {
-        material,
-        registration_ciphertext: crypto.registration_ciphertext,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn otp_envelopes_decrypt_to_the_reference_nonce_and_hashes() {
+    use rusthinq_cloud::pairing::{Crypto, envelopes};
+    async fn prepare(id: &str, otp: &str, key: &str) -> Result<Crypto, Error> {
+        let client = crate::cloud::Client::new("KR").unwrap();
+        client
+            .run(envelopes(id.into(), otp.into(), key.into()))
+            .await
+            .unwrap()
+    }
+    #[tokio::test]
+    async fn otp_envelopes_decrypt_to_the_reference_nonce_and_hashes() {
         let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
         let pem = String::from_utf8(rsa.public_key_to_pem().unwrap()).unwrap();
-        let crypto = prepare("device", "otp", &pem).unwrap();
+        let crypto = prepare("device", "otp", &pem).await.unwrap();
         let mut first = vec![0; 256];
         let n = rsa
             .private_decrypt(
@@ -447,13 +198,13 @@ mod tests {
         assert!(public.public_eq(&PKey::private_key_from_pem(crypto.private.as_bytes()).unwrap()));
         let der =
             base64::engine::general_purpose::STANDARD.encode(rsa.public_key_to_der().unwrap());
-        assert!(prepare("device", "otp", &der).is_ok());
+        assert!(prepare("device", "otp", &der).await.is_ok());
     }
-    #[test]
-    fn invalid_material_and_unbounded_crypto_inputs_are_rejected() {
-        assert!(prepare("", "otp", "bad").is_err());
-        assert!(prepare("d", &"o".repeat(398), "bad").is_err());
-        assert!(prepare("d", "o", &"x".repeat(8193)).is_err());
+    #[tokio::test]
+    async fn invalid_material_and_unbounded_crypto_inputs_are_rejected() {
+        assert!(prepare("", "otp", "bad").await.is_err());
+        assert!(prepare("d", &"o".repeat(398), "bad").await.is_err());
+        assert!(prepare("d", "o", &"x".repeat(8193)).await.is_err());
         let material = Material::ThinQ1 {
             http_server: "http://cloud.example".into(),
             rti_server: "host:5222".into(),

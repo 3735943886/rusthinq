@@ -1,3 +1,4 @@
+use rusthinq_bridge::pairing::Validate;
 use rusthinq_tools::{Client, capture_event, decode, encode, mcp, read_capture};
 use serde_json::json;
 #[test]
