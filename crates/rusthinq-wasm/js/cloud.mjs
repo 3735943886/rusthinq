@@ -3,30 +3,26 @@
 // connections serve `lg_connect`, `lg_write` and `lg_close`. RuntimeHost (`runtime.mjs`)
 // drives both; the core decides everything else.
 //
-// HTTPS follows the daemon's client: https only, no redirects followed, 10 s to connect, 15 s
-// in all unless the request says less, and at most 1 MiB either way. A failed status is
-// answered with whatever was read.
+// HTTPS follows the daemon's client: no redirects followed, 10 s to connect, and the limits
+// each request carries (the core's: its deadline and the most a response may hold). A failed
+// status is answered with whatever was read.
 import crypto from 'node:crypto';
 import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
 
-const LIMIT = 1_048_576;
 const base64 = (bytes) => Buffer.from(bytes).toString('base64');
 const fromBase64 = (text) => Buffer.from(text, 'base64');
 
-/** One HTTPS exchange: `{response: {status, body}}` or `{error: {kind}}`. */
-export function send({ method, url, headers, body, timeout_ms }, { request = https.request } = {}) {
+/** One HTTPS exchange: `{response: {status, body}}` or `{error: {kind}}`. The core checked
+ * the request (HTTPS, its size) and set `timeout_ms` and `limit`; this keeps to them. */
+export function send({ method, url, headers, body, timeout_ms, limit }, { request = https.request } = {}) {
   let target;
   try {
     target = new URL(url);
   } catch {
     return Promise.resolve({ error: { kind: 'invalid_input' } });
   }
-  if (target.protocol !== 'https:' || (body != null && Buffer.byteLength(body) > LIMIT)) {
-    return Promise.resolve({ error: { kind: 'invalid_input' } });
-  }
-  const limit = Math.min(timeout_ms ?? 15_000, 15_000);
   return new Promise((resolve) => {
     let settled = false;
     const done = (answer) => {
@@ -36,19 +32,19 @@ export function send({ method, url, headers, body, timeout_ms }, { request = htt
       req.destroy();
       resolve(answer);
     };
-    const timer = setTimeout(() => done({ error: { kind: 'network' } }), limit);
+    const timer = setTimeout(() => done({ error: { kind: 'network' } }), timeout_ms);
     const req = request(target, { method, headers: Object.fromEntries(headers) }, (response) => {
       const status = response.statusCode;
       const success = status >= 200 && status < 300;
       const chunks = [];
       let size = 0;
       const declared = Number(response.headers['content-length']);
-      if (success && declared > LIMIT) {
+      if (success && declared > limit) {
         done({ error: { kind: 'response_exceeded' } });
         return;
       }
       response.on('data', (chunk) => {
-        if (chunk.length > LIMIT - size) {
+        if (chunk.length > limit - size) {
           // A failed status is answered with what was read.
           done(success ? { error: { kind: 'response_exceeded' } } : { response: { status, body: base64(Buffer.concat(chunks)) } });
           return;
@@ -65,18 +61,17 @@ export function send({ method, url, headers, body, timeout_ms }, { request = htt
   });
 }
 
-/** The PEM blocks of a certificate chain, 1 to 16 of them, at most 64 KiB. */
+/** The PEM blocks of a certificate chain. The core checked its size and count. */
 function certificates(pem) {
-  if (typeof pem !== 'string' || pem.length > 65536) throw new Error('invalid certificates');
+  if (typeof pem !== 'string') throw new Error('invalid certificates');
   const blocks = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) ?? [];
-  if (blocks.length === 0 || blocks.length > 16) throw new Error('invalid certificates');
+  if (blocks.length === 0) throw new Error('invalid certificates');
   return blocks.map((block) => new crypto.X509Certificate(block));
 }
 /** The daemon's material check: the key matches the leaf, the CA parses, and when `current`
  * the leaf is valid now. ThinQ1 material has nothing to check. */
 function verifyMaterial(material, current) {
   if (!material.private_key) return;
-  if (material.private_key.length > 8192) throw new Error('invalid key');
   const key = crypto.createPrivateKey(material.private_key);
   const [leaf] = certificates(material.certificate);
   certificates(material.ca_certificate);
@@ -87,7 +82,7 @@ function verifyMaterial(material, current) {
   }
 }
 function publicKey(key) {
-  if (typeof key !== 'string' || key.length > 8192) throw new Error('invalid key');
+  if (typeof key !== 'string') throw new Error('invalid key');
   return key.includes('BEGIN')
     ? crypto.createPublicKey(key)
     : crypto.createPublicKey({ key: fromBase64(key.trim()), format: 'der', type: 'spki' });
@@ -113,10 +108,8 @@ export async function answer(effect, options = {}) {
       return { signed: base64(crypto.sign('sha256', fromBase64(effect.sign.data), effect.sign.private)) };
     }
     if (effect.encrypt) {
+      // The core checks the key's size, and the modulus by the ciphertext's.
       const key = publicKey(effect.encrypt.key);
-      if (![256, 384, 512].includes(key.asymmetricKeyDetails?.modulusLength / 8)) {
-        return { error: { kind: 'invalid_input' } };
-      }
       const encrypted = crypto.publicEncrypt(
         { key, padding: crypto.constants.RSA_PKCS1_PADDING }, fromBase64(effect.encrypt.plain));
       return { encrypted: base64(encrypted) };

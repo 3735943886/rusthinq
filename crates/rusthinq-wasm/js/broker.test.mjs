@@ -10,7 +10,8 @@ import { RusthinqError, RusthinqWasm } from './rusthinq-wasm.mjs';
 const wasmPath = process.env.RUSTHINQ_WASM;
 const module = wasmPath ? new WebAssembly.Module(readFileSync(wasmPath)) : null;
 const options = { skip: !module && 'RUSTHINQ_WASM not set' };
-const fixedClock = () => ({ mid: 123456, calendar: [26, 9, 1, 5, 6, 7, 4] });
+// 2026-10-01 05:06:07 UTC, a Thursday.
+const fixedClock = () => ({ mid: 1790831167000 });
 
 function frame(first, body) {
   const length = [];
@@ -111,7 +112,7 @@ async function provision(appliance, did, events) {
   const answer = await appliance.nextPublish();
   assert.equal(answer.topic, `lime/devices/${did}`);
   assert.equal(answer.payload.cmd, 'completeProvisioning');
-  assert.equal(answer.payload.mid, 123456);
+  assert.equal(answer.payload.mid, 1790831167000);
   appliance.send(publish(`clip/message/devices/${did}`, { did, cmd: 'completeProvisioning_ack' }));
   await waitFor(() => fresh().some((e) => e.type === 'ready' && e.session.device === did));
   return fresh().find((e) => e.type === 'up' && e.session.device === did).session;

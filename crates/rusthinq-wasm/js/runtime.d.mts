@@ -64,7 +64,9 @@ export type LgCommand =
   | ['complete', { url: string }]
   | ['refresh', {}]
   | ['logout', {}]
-  | ['pair', { device: string; alias: string; model?: string; device_type?: string; thinq2?: boolean; incarnation?: number }]
+  /** The account's appliances as LG lists them now: `{devices}` (also an `lg_inventory` event). */
+  | ['inventory', {}]
+  | ['pair', { device: string; alias?: string; model?: string; device_type?: string; thinq2?: boolean; incarnation?: number }]
   | ['adopt', { device: string; archive: unknown; incarnation?: number }]
   | ['enable', { device: string; enabled: boolean; incarnation?: number }]
   | ['unpair', { device: string; incarnation?: number }];
@@ -128,6 +130,8 @@ export declare class RuntimeHost {
   /** For `js/firmware.mjs`'s front door. */
   firmwareRoute(hello: Uint8Array): { incomplete?: true; refuse?: true; relay?: string; local?: string | null };
   firmwareHandshake(name: string, ok: boolean): { error?: string };
+  /** The relay limits: at most `relays` open at once, `timeout_ms` to connect. */
+  firmwareLimits(): { relays: number; timeout_ms: number };
   sessions(): Session[];
   stop(): Promise<void>;
 }

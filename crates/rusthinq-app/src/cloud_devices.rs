@@ -26,18 +26,10 @@ use std::{
 };
 use tokio::{sync::watch, time::timeout};
 
-#[derive(Clone, Debug)]
-pub struct Pair {
-    pub device: String,
-    pub incarnation: u64,
-    pub alias: String,
-    pub device_type: String,
-    pub model: String,
-    pub thinq2: bool,
-}
 #[derive(Clone)]
 pub enum Operation {
-    Pair(Pair),
+    /// What it leaves out comes from what the bridge knows of the appliance.
+    Pair(link::Pair),
     /// `archive` is pairing material as `rusthinqctl migrate` converts a 0.1 registration.
     Adopt {
         device: String,
@@ -57,14 +49,7 @@ pub enum Operation {
 impl Operation {
     fn command(self) -> link::Command {
         match self {
-            Self::Pair(pair) => link::Command::Pair(link::Pair {
-                device: pair.device,
-                incarnation: pair.incarnation,
-                alias: pair.alias,
-                device_type: pair.device_type,
-                model: pair.model,
-                thinq2: pair.thinq2,
-            }),
+            Self::Pair(pair) => link::Command::Pair(pair),
             Self::Adopt {
                 device,
                 incarnation,
@@ -121,34 +106,32 @@ fn appliances(app: &App) -> BTreeMap<String, (Appliance, Option<Value>)> {
     let drivers = app.driver_models();
     let persisted = app.persisted_models();
     let scripts = app.script_states();
+    let reported = app.metadata_snapshot();
     app.snapshot()
         .into_iter()
         .map(|device| {
             let id = device.entry.id.clone();
             let session = device.session.map(|s| s.generation);
-            let stored = persisted
-                .get(&id)
-                .filter(|m| m.incarnation == device.entry.incarnation);
-            let appliance = Appliance {
+            let appliance = Appliance::from_known(link::Known {
                 incarnation: device.entry.incarnation,
                 online: device.online,
                 removing: device.removal.is_some(),
                 session,
-                model: drivers
+                chosen: drivers
                     .get(&id)
-                    .map(|m| m.1.clone())
-                    .or_else(|| persisted.get(&id).map(|m| m.model_name.clone())),
-                device_type: persisted
-                    .get(&id)
-                    .map(|m| m.device_type.clone())
-                    .filter(|t| !t.is_empty()),
-                thinq2: drivers.get(&id).map(|m| m.2).or(stored.map(|m| m.thinq2)),
-                driver: session.is_some_and(|generation| {
-                    scripts
-                        .get(&id)
-                        .is_some_and(|(key, _, _)| key.generation == generation)
+                    .map(|(key, model, thinq2)| (key.generation, model.as_str(), *thinq2)),
+                driver: scripts.get(&id).map(|(key, _, _)| key.generation),
+                stored: persisted.get(&id).map(|stored| link::Stored {
+                    incarnation: stored.incarnation,
+                    model_name: &stored.model_name,
+                    device_type: &stored.device_type,
+                    thinq2: stored.thinq2,
                 }),
-            };
+                reported_type: reported
+                    .iter()
+                    .find(|reported| reported.device_id == id)
+                    .map(|reported| reported.device_type.as_str()),
+            });
             let deploy = session.and_then(|generation| app.cloud_deploy(&id, generation));
             (id, (appliance, deploy))
         })

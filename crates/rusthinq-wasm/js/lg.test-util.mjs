@@ -105,7 +105,8 @@ export class FakeLg {
 
 /**
  * The pairing file: `d` paired as incarnation 1 and enabled, served by LG on `mqttPort`. `keys`
- * (`ca_certificate`, `private_key`, `certificate`) replace placeholders an enable would refuse.
+ * (`ca_certificate`, `private_key`, `certificate`) replace placeholders the bridge refuses to
+ * connect with, as an enable does.
  */
 export function pairings(mqttPort, { pub = 'clip/pub', prov = 'clip/prov', sub = 'clip/d/sub' } = {}, keys = {}) {
   return Buffer.from(JSON.stringify({

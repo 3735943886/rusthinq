@@ -11,17 +11,19 @@
 // redirecting their addresses), give one that resolves elsewhere, or downloads loop back here.
 import net from 'node:net';
 
-const MAX_RELAYS = 64;
-
 /**
  * @param {{ firmwareRoute(hello: Buffer): object, firmwareHandshake(name: string, ok: boolean): object }} host
  * @param {import('node:tls').Server} server
  */
 export function frontDoor(host, server, {
   connect = (name) => net.connect(443, name),
-  timeout = 10_000,
+  timeout,
   onDiagnostic = () => {},
 } = {}) {
+  // The core's limits; `timeout` replaces its (tests).
+  const limits = host.firmwareLimits();
+  const MAX_RELAYS = limits.relays;
+  timeout ??= limits.timeout_ms;
   // What each connection handed to `server` asked for, until its handshake ends: with
   // `secureConnection`, or with the connection closing first.
   const names = new Map();

@@ -37,9 +37,9 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            host_capacity: 256,
-            max_connections: 64,
-            connect_timeout: Duration::from_secs(10),
+            host_capacity: crate::firmware::CAPACITY,
+            max_connections: crate::firmware::RELAYS,
+            connect_timeout: crate::firmware::CONNECT,
             transfer_timeout: None,
         }
     }

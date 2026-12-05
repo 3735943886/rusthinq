@@ -11,7 +11,8 @@ import { RusthinqError, RusthinqTrap, RusthinqWasm } from './rusthinq-wasm.mjs';
 const wasmPath = process.env.RUSTHINQ_WASM;
 const module = wasmPath ? new WebAssembly.Module(readFileSync(wasmPath)) : null;
 const options = { skip: !module && 'RUSTHINQ_WASM not set' };
-const fixedClock = () => ({ mid: 123456, calendar: [26, 9, 1, 5, 6, 7, 4] });
+// 2026-10-01 05:06:07 UTC, a Thursday.
+const fixedClock = () => ({ mid: 1790831167000 });
 
 const driver = `
 fn start(ctx) { ctx.publish("init"); ctx.send_clip("hello", 1, "{}"); }

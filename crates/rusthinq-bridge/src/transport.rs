@@ -63,11 +63,9 @@ fn invalid() -> io::Error {
     )
 }
 fn roots(pem: &str) -> io::Result<X509StoreBuilder> {
-    if pem.len() > 65536 {
-        return Err(invalid());
-    }
+    rusthinq_cloud::pairing::chain(pem).map_err(|_| invalid())?;
     let certificates = X509::stack_from_pem(pem.as_bytes()).map_err(|_| invalid())?;
-    if certificates.is_empty() || certificates.len() > 16 {
+    if certificates.is_empty() {
         return Err(invalid());
     }
     let mut store = X509StoreBuilder::new().map_err(|_| invalid())?;

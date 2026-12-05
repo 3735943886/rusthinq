@@ -55,7 +55,9 @@ const { outputs, error } = engine.invoke({ id: 'dev1', generation, function: '__
 - **The LG bridge.** With an `lg` option, `RuntimeHost` runs the daemon's bridge too, so the
   ThinQ app keeps working: `lg: { load, savePairings, saveCredentials }`, then
   `host.lg('login', { country })` (LG's sign-in page), `host.lg('complete', { url })` (where it
-  ended), `host.lg('pair', { device, alias })`, `enable`, `unpair`, `refresh`, `logout`, and
+  ended), `host.lg('pair', { device })` (model, device type, protocol and alias, which defaults
+  to the model, from what the runtime knows of the appliance, as the daemon's), `enable`,
+  `unpair`, `refresh`, `logout`, `inventory` (the account's appliances as LG lists them), and
   `host.lgStatus()`. The account behaves as the daemon's: credentials are stored before a
   sign-in is used, and a logout cancels what was asked before it. The core is
   `rusthinq_cloud::link` (account, pairings, operations, one cloud session per appliance) inside

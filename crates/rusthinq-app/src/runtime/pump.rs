@@ -194,8 +194,15 @@ impl Host for Daemon {
                 *locked(&self.shared.persisted_models) = state.metadata.clone();
                 self.shared.state_changed.send_replace(());
             }
-            Change::Models(models) => *locked(&self.shared.driver_models) = models.clone(),
-            Change::Metadata(metadata) => *locked(&self.shared.metadata) = metadata.clone(),
+            // The LG bridge's facts are drawn from these too.
+            Change::Models(models) => {
+                *locked(&self.shared.driver_models) = models.clone();
+                self.shared.state_changed.send_replace(());
+            }
+            Change::Metadata(metadata) => {
+                *locked(&self.shared.metadata) = metadata.clone();
+                self.shared.state_changed.send_replace(());
+            }
             #[cfg(feature = "scripting")]
             Change::Scripts(states) => {
                 *locked(&self.shared.script_states) = states.clone();

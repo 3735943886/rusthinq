@@ -38,12 +38,60 @@ impl fmt::Debug for Material {
 /// What the host checks with X.509 and key parsing.
 #[derive(Debug)]
 pub enum Check {
-    /// The private key matches the first certificate of `certificate`, both chains parse with 1
-    /// to 16 certificates of at most 64 KB, the key is at most 8 KB, and with `current` the
-    /// leaf is valid now. `Error::InvalidResponse` otherwise.
+    /// The private key matches the first certificate of `certificate`, both chains parse, and
+    /// with `current` the leaf is valid now. `Error::InvalidResponse` otherwise.
     Material(Material, bool),
-    /// 1 to 16 PEM certificates, at most 64 KB.
+    /// The PEM certificates parse.
     Certificates(String),
+}
+/// The longest key text.
+const KEY: usize = 8192;
+/// A certificate chain's limits: at most 64 KiB, 1 to 16 PEM certificates.
+pub fn chain(pem: &str) -> Result<(), Error> {
+    let certificates = pem.matches("-----BEGIN CERTIFICATE-----").count();
+    if pem.len() > 65536 || !(1..=16).contains(&certificates) {
+        return Err(Error::InvalidResponse);
+    }
+    Ok(())
+}
+impl Check {
+    /// What needs no parsing, for every host: the key at most 8 KiB, each chain within
+    /// [`chain`]'s limits. The host parses the rest.
+    pub fn limits(&self) -> Result<(), Error> {
+        match self {
+            Self::Certificates(pem) => chain(pem),
+            Self::Material(Material::ThinQ1 { .. }, _) => Ok(()),
+            Self::Material(
+                Material::ThinQ2 {
+                    private_key,
+                    certificate,
+                    ca_certificate,
+                    ..
+                },
+                _,
+            ) => {
+                if private_key.len() > KEY {
+                    return Err(Error::InvalidResponse);
+                }
+                chain(certificate)?;
+                chain(ca_certificate)
+            }
+        }
+    }
+}
+/// An RSA public key for the OTP's encryption: at most 8 KiB of text.
+pub(crate) fn encryption_key(key: &str) -> Result<(), Error> {
+    if key.len() > KEY {
+        return Err(Error::InvalidInput);
+    }
+    Ok(())
+}
+/// RSA PKCS#1 ciphertext is as long as the key's modulus: 2048, 3072 or 4096 bits.
+pub(crate) fn encrypted(ciphertext: &[u8]) -> Result<(), Error> {
+    if !matches!(ciphertext.len(), 256 | 384 | 512) {
+        return Err(Error::InvalidInput);
+    }
+    Ok(())
 }
 /// An MQTT service address: `ssl://` or `mqtts://` with a host, no path, query or credentials.
 pub fn service(value: &str) -> Result<Url, Error> {

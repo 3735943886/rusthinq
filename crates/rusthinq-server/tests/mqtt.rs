@@ -348,10 +348,7 @@ async fn empty_client_ids_provision_independent_device_sessions() {
 }
 impl Clock for FixedClock {
     fn sample(&self) -> io::Result<Sample> {
-        Ok(Sample {
-            mid: 123456,
-            calendar: [26, 9, 1, 5, 6, 7, 4],
-        })
+        Ok(Sample { mid: 1790831167000 })
     }
 }
 
@@ -480,7 +477,7 @@ async fn provisioning<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, did: &s
     };
     let response: Value = serde_json::from_slice(&payload).unwrap();
     assert_eq!(response["cmd"], "completeProvisioning");
-    assert_eq!(response["mid"], 123456);
+    assert_eq!(response["mid"], 1_790_831_167_000u64);
     assert_eq!(response["data"]["provisioningType"], "deploy");
     response
 }

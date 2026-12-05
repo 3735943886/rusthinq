@@ -5,7 +5,6 @@ use crate::{
     tls::{LocalFuture, LocalService, Transport},
     write_frame,
 };
-use chrono::{Datelike, Timelike};
 use rusthinq_broker::{Action, Bridge, Connection, Settings, encode_publish};
 pub use rusthinq_broker::{Clock, Sample};
 use serde_json::Value;
@@ -19,21 +18,12 @@ use tokio::{
 pub struct SystemClock;
 impl Clock for SystemClock {
     fn sample(&self) -> io::Result<Sample> {
-        let now = chrono::Utc::now();
+        let mid = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_millis();
         Ok(Sample {
-            mid: now
-                .timestamp_millis()
-                .try_into()
-                .map_err(io::Error::other)?,
-            calendar: [
-                now.year().rem_euclid(100) as u8,
-                now.month0() as u8,
-                now.day() as u8,
-                now.hour() as u8,
-                now.minute() as u8,
-                now.second() as u8,
-                now.weekday().num_days_from_sunday() as u8,
-            ],
+            mid: mid.try_into().map_err(io::Error::other)?,
         })
     }
 }

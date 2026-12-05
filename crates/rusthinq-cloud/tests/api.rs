@@ -1,6 +1,7 @@
 //! LG flows run by a scripted host, as a wasm host runs them: no sockets, no runtime.
+use base64::Engine as _;
 use rusthinq_cloud::{
-    api::{Client, Error, Gateway, Method, Request, Response},
+    api::{self, Client, Error, Gateway, Method, Request, Response},
     effects::{Answer, Effect, Key, Level, Log, Step, Task},
     pairing::{Check, Material},
 };
@@ -71,7 +72,8 @@ impl Host {
             }
             Effect::Encrypt { plain, .. } => {
                 self.encrypted.push(plain);
-                Answer::Encrypted(Ok(vec![1, 2, 3]))
+                // As long as a 2048-bit modulus.
+                Answer::Encrypted(Ok(vec![1; 256]))
             }
             Effect::Verify(Check::Certificates(_) | Check::Material(..)) => {
                 Answer::Verified(Ok(()))
@@ -180,6 +182,8 @@ fn reads_are_retried_and_mutations_are_not() {
     );
 }
 
+/// A certificate as far as the core looks: the host parses it.
+const PEM: &str = "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n";
 #[test]
 fn thinq2_pairing_encrypts_the_otp_envelopes_and_keeps_the_new_key() {
     let mut host = Host::default();
@@ -188,8 +192,8 @@ fn thinq2_pairing_encrypts_the_otp_envelopes_and_keeps_the_new_key() {
         ok(json!({"devices":[{"deviceId":"d","alias":"Kitchen"}]})),
         ok(json!({"otp":"otp","publicKey":"KEY"})),
         ok(json!({"apiServer":"https://iot.example","mqttServer":"ssl://mqtt.example:8883"})),
-        (200, json!({"certificatePem":"CA"})),
-        ok(json!({"certificatePem":"LEAF","publication":{"message":"clip/m","provisioning":"clip/p"},"subscription":{"message":"lime/d"}})),
+        (200, json!({"certificatePem":PEM})),
+        ok(json!({"certificatePem":PEM,"publication":{"message":"clip/m","provisioning":"clip/p"},"subscription":{"message":"lime/d"}})),
         ok(Value::Null),
     ]);
     let device = rusthinq_cloud::api::NewDevice {
@@ -237,7 +241,10 @@ fn thinq2_pairing_encrypts_the_otp_envelopes_and_keeps_the_new_key() {
     let body: Value = serde_json::from_str(add.body.as_deref().unwrap()).unwrap();
     // The alias LG already has is kept.
     assert_eq!(body["aliasPrefix"], "Kitchen");
-    assert_eq!(body["ciphertext"], "AQID");
+    assert_eq!(
+        body["ciphertext"],
+        base64::engine::general_purpose::STANDARD.encode([1; 256])
+    );
 }
 
 #[test]
@@ -269,4 +276,72 @@ fn thinq1_setup_posts_to_the_stored_https_server() {
     let task = rusthinq_cloud::pairing::thinq1_setup(&material, "d", "M", "201").unwrap();
     assert_eq!(host.run(task), Err(Error::Http(500)));
     assert!(rusthinq_cloud::pairing::thinq1_setup(&material, "", "M", "201").is_err());
+}
+
+#[test]
+fn every_request_is_https_bounded_and_has_a_deadline() {
+    let request = |url: &str, body: Option<String>, timeout: Option<Duration>| Request {
+        step: "test",
+        method: Method::Post,
+        url: Url::parse(url).unwrap(),
+        headers: Default::default(),
+        body,
+        timeout,
+    };
+    let mut host = Host::default();
+    // Refused before any host sees it.
+    for refused in [
+        request("http://lg.example/", None, None),
+        request(
+            "https://lg.example/",
+            Some("x".repeat(api::LIMIT + 1)),
+            None,
+        ),
+    ] {
+        assert_eq!(host.run(api::fetch(refused)), Err(Error::InvalidInput));
+    }
+    assert!(host.sent.is_empty());
+    // The core's deadline, or a shorter one the request asks for; never a longer one.
+    for (asked, given) in [
+        (None, api::TIMEOUT),
+        (Some(Duration::from_secs(10)), Duration::from_secs(10)),
+        (Some(Duration::from_secs(60)), api::TIMEOUT),
+    ] {
+        host.replies.push_back((200, json!({})));
+        let _ = host.run(api::fetch(request("https://lg.example/", None, asked)));
+        assert_eq!(host.sent.pop().and_then(|sent| sent.timeout), Some(given));
+    }
+}
+
+#[test]
+fn key_and_certificate_limits_need_no_parsing() {
+    use rusthinq_cloud::pairing::chain;
+    let certificate = PEM;
+    assert!(chain(certificate).is_ok());
+    assert!(chain(&certificate.repeat(16)).is_ok());
+    assert_eq!(chain(&certificate.repeat(17)), Err(Error::InvalidResponse));
+    assert_eq!(chain("no certificate"), Err(Error::InvalidResponse));
+    let padded = format!("{certificate}{}", " ".repeat(65536));
+    assert_eq!(chain(&padded), Err(Error::InvalidResponse));
+    let material = |private_key: String| {
+        Check::Material(
+            Material::ThinQ2 {
+                country: "KR".into(),
+                api_server: "https://api.example".into(),
+                mqtt_server: "ssl://mqtt.example:8883".into(),
+                pub_topic: "a".into(),
+                prov_topic: "b".into(),
+                sub_topic: "c".into(),
+                private_key,
+                certificate: certificate.into(),
+                ca_certificate: certificate.into(),
+            },
+            true,
+        )
+    };
+    assert!(material("k".repeat(8192)).limits().is_ok());
+    assert_eq!(
+        material("k".repeat(8193)).limits(),
+        Err(Error::InvalidResponse)
+    );
 }

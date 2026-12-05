@@ -10,10 +10,7 @@ use std::time::Duration;
 struct FixedClock;
 impl Clock for FixedClock {
     fn sample(&self) -> std::io::Result<Sample> {
-        Ok(Sample {
-            mid: 123456,
-            calendar: [26, 9, 1, 5, 6, 7, 4],
-        })
+        Ok(Sample { mid: 1790831167000 })
     }
 }
 
@@ -240,7 +237,7 @@ fn provisioning_is_answered_in_order_and_readiness_follows_the_ack() {
     assert_eq!(written.len(), 1, "{seen:?}");
     let response = payload_of(written[0]);
     assert_eq!(response["cmd"], "completeProvisioning");
-    assert_eq!(response["mid"], 123456);
+    assert_eq!(response["mid"], 1_790_831_167_000u64);
     assert_eq!(response["data"]["provisioningType"], "deploy");
     assert!(
         !seen
@@ -650,4 +647,15 @@ fn the_will_is_reported_unless_the_appliance_disconnected_cleanly_or_was_closed(
                 .any(|seen| matches!(seen, Seen::Diagnostic(MqttDiagnostic::Closed { .. })))
         );
     }
+}
+
+#[test]
+fn the_calendar_is_utc_from_the_wall_clock() {
+    let at = |mid| rusthinq_broker::Sample { mid }.calendar();
+    assert_eq!(at(0), [70, 0, 1, 0, 0, 0, 4]);
+    // 2026-10-01 05:06:07 UTC, a Thursday.
+    assert_eq!(at(1_790_831_167_000), [26, 9, 1, 5, 6, 7, 4]);
+    // 2000-02-29 23:59:59 UTC, a Tuesday; 2100-03-01 00:00:00 UTC, a Monday.
+    assert_eq!(at(951_868_799_000), [0, 1, 29, 23, 59, 59, 2]);
+    assert_eq!(at(4_107_542_400_000), [0, 2, 1, 0, 0, 0, 1]);
 }

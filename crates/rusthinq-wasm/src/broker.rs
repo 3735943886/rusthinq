@@ -269,17 +269,12 @@ impl Broker {
     }
 }
 
-/// The time sample the host sends: `{mid, calendar}`, where `mid` is the wall clock in ms and
-/// `calendar` is UTC `[year % 100, month0, day, hour, minute, second, weekday from Sunday]`.
-struct HostClock(Option<Sample>);
+/// The time sample the host sends: `{mid}`, the wall clock in ms since the Unix epoch.
+struct HostClock(Option<u64>);
 impl Clock for HostClock {
     fn sample(&self) -> std::io::Result<Sample> {
         self.0
-            .as_ref()
-            .map(|sample| Sample {
-                mid: sample.mid,
-                calendar: sample.calendar,
-            })
+            .map(|mid| Sample { mid })
             .ok_or_else(|| std::io::Error::other("no clock sample"))
     }
 }
@@ -290,20 +285,7 @@ fn clock(request: &Map<String, Value>) -> Result<HostClock, Failure> {
     let mid = clock["mid"]
         .as_u64()
         .ok_or_else(|| invalid("`clock.mid` must be a non-negative integer"))?;
-    let calendar: Vec<u8> = clock["calendar"]
-        .as_array()
-        .filter(|parts| parts.len() == 7)
-        .and_then(|parts| {
-            parts
-                .iter()
-                .map(|part| part.as_u64().and_then(|part| u8::try_from(part).ok()))
-                .collect()
-        })
-        .ok_or_else(|| invalid("`clock.calendar` is seven small integers"))?;
-    Ok(HostClock(Some(Sample {
-        mid,
-        calendar: calendar.try_into().expect("seven"),
-    })))
+    Ok(HostClock(Some(mid)))
 }
 fn now(request: &Map<String, Value>) -> Result<Duration, Failure> {
     Ok(Duration::from_millis(unsigned(request, "now_ms")?))
