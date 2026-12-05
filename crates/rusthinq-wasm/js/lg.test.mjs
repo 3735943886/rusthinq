@@ -2,13 +2,12 @@
 // The LG bridge end to end: a simulated appliance through the broker and the runtime, a
 // simulated LG account over HTTPS and a simulated LG MQTT server, all on real sockets.
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import net from 'node:net';
-import { Readable } from 'node:stream';
 import { test } from 'node:test';
-import { Appliance, connect, open, publish, subscribe, waitFor } from './appliance.test-util.mjs';
+import { open, publish, waitFor } from './appliance.test-util.mjs';
 import { Authority } from './authority.mjs';
+import { FakeLg, api, fakeRequest, ok, pairings, provision, signIn } from './lg.test-util.mjs';
 import { answer } from './cloud.mjs';
 import { RuntimeHost } from './runtime.mjs';
 import { RusthinqWasm } from './rusthinq-wasm.mjs';
@@ -16,124 +15,6 @@ import { RusthinqWasm } from './rusthinq-wasm.mjs';
 const wasmPath = process.env.RUSTHINQ_WASM;
 const module = wasmPath ? new WebAssembly.Module(readFileSync(wasmPath)) : null;
 const options = { skip: !module && 'RUSTHINQ_WASM not set' };
-
-const api = 'https://api.example/';
-const ok = (result) => [200, { resultCode: '0000', result }];
-const signIn = () => [
-  ok({ uris: { empFrontBaseUri2: api, empOauthBaseUri: api }, thinq2Uri: api }),
-  [200, { access_token: 'access', expires_in: 600 }],
-  [200, { status: 1, account: { userNo: 'user' } }],
-  ok(null),
-  ok({ item: [{ homeId: 'home', currentHomeYn: 'Y' }] }),
-];
-/** `https.request` answering from `replies`, recording what was sent. */
-function fakeRequest(replies, sent) {
-  return (target, { method, headers }, callback) => {
-    const request = new EventEmitter();
-    request.setTimeout = () => request;
-    request.destroy = () => {};
-    request.end = (body) => {
-      sent.push({ method, url: target.href, headers, body });
-      const [status, json] = replies.shift() ?? [503, {}];
-      setImmediate(() => {
-        const response = Readable.from([Buffer.from(JSON.stringify(json))]);
-        response.statusCode = status;
-        response.headers = {};
-        callback(response);
-      });
-    };
-    return request;
-  };
-}
-
-/** LG's MQTT side of one bridged device: provisions it, then records what it relays. */
-class FakeLg {
-  constructor() {
-    this.sockets = [];
-    this.received = [];
-    this.server = net.createServer((socket) => this.#serve(socket));
-    open.push({ close: () => this.server.close() });
-  }
-  listen() {
-    return new Promise((resolve) => this.server.listen(0, '127.0.0.1', () => resolve(this.server.address().port)));
-  }
-  #serve(socket) {
-    this.sockets.push(socket);
-    open.push(socket);
-    let buffer = Buffer.alloc(0);
-    socket.on('data', (data) => {
-      buffer = Buffer.concat([buffer, data]);
-      for (;;) {
-        let length = 0, multiplier = 1, index = 1;
-        for (; index < buffer.length; index += 1) {
-          length += (buffer[index] & 127) * multiplier;
-          multiplier *= 128;
-          if (!(buffer[index] & 128)) break;
-        }
-        if (index >= buffer.length || buffer.length < index + 1 + length) return;
-        const first = buffer[0];
-        const body = buffer.subarray(index + 1, index + 1 + length);
-        buffer = buffer.subarray(index + 1 + length);
-        this.#packet(socket, first, body);
-      }
-    });
-  }
-  #packet(socket, first, body) {
-    switch (first >> 4) {
-      case 1: socket.write(Buffer.from([0x20, 2, 0, 0])); break;
-      case 8: socket.write(Buffer.from([0x90, 3, body[0], body[1], 1])); break;
-      case 3: {
-        const topicLength = body.readUInt16BE(0);
-        const topic = body.subarray(2, 2 + topicLength).toString();
-        const qos = (first >> 1) & 3;
-        const offset = 2 + topicLength + (qos ? 2 : 0);
-        const payload = JSON.parse(body.subarray(offset).toString().replace(/\0$/, ''));
-        this.received.push({ topic, payload });
-        if (qos) socket.write(Buffer.from([0x40, 2, body[2 + topicLength], body[3 + topicLength]]));
-        if (payload.cmd === 'preDeploy') this.command({ did: 'd', cmd: 'completeProvisioning' });
-        break;
-      }
-      case 12: socket.write(Buffer.from([0xd0, 0])); break;
-      default: break;
-    }
-  }
-  command(payload) {
-    this.sockets.at(-1).write(publish('clip/d/sub', payload));
-  }
-}
-
-function pairings(mqttPort) {
-  return Buffer.from(JSON.stringify({
-    schema: 1,
-    next: 1,
-    records: {
-      d: {
-        attempt: { owner: { device: 'd', incarnation: 1, account: 'user' }, sequence: 1 },
-        material: {
-          platform: 'thinq2', country: 'KR', api_server: 'https://api.example',
-          mqtt_server: `ssl://127.0.0.1:${mqttPort}`, ca_certificate: 'CA', private_key: 'KEY',
-          certificate: 'CERT', pub_topic: 'clip/pub', prov_topic: 'clip/prov', sub_topic: 'clip/d/sub',
-        },
-        enabled: true,
-      },
-    },
-  }));
-}
-
-/** A ThinQ2 appliance that provisions with a deploy the cloud session can replay. */
-async function provision(port) {
-  const appliance = new Appliance(port);
-  appliance.send(connect('x'));
-  await appliance.next();
-  appliance.send(subscribe(1, 'lime/devices/d'));
-  await appliance.next();
-  appliance.send(publish('clip/provisioning/devices/d', {
-    did: 'd', cmd: 'deploy', kind: 'MODEL', data: { appInfo: { a: 1 }, platformInfo: { p: 1 } },
-  }));
-  assert.equal((await appliance.nextPublish()).payload.cmd, 'completeProvisioning');
-  appliance.send(publish('clip/message/devices/d', { did: 'd', cmd: 'completeProvisioning_ack' }));
-  return appliance;
-}
 
 test('a paired appliance is bridged to LG both ways and unpaired through the account', options, async () => {
   const lg = new FakeLg();

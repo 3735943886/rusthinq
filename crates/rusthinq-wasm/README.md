@@ -68,7 +68,9 @@ const { outputs, error } = engine.invoke({ id: 'dev1', generation, function: '__
   wasm and native answer identically, over every driver when `RUSTHINQ_SCRIPTS_CHECKOUT` is
   set. `js/broker.test.mjs` runs simulated appliances over real TCP sockets through the wasm
   broker, `js/runtime.test.mjs` with drivers on top, and `js/lg.test.mjs` the LG bridge
-  against a simulated LG. `js/conformance.test.mjs`
+  against a simulated LG. `js/lg-conformance.test.mjs` runs the bridge scenarios of
+  `rusthinq-cloud/tests/bridge-scenarios.json`, which the daemon runs too
+  (`rusthinq-app/tests/bridge_conformance.rs`). `js/conformance.test.mjs`
   runs the scenarios of `rusthinq-runtime/tests/host-scenarios.json`, which the daemon's host
   runs too (`rusthinq-app/tests/host_conformance.rs`): a behaviour both hosts must have belongs
   there. `scripts/check-0.2.sh` runs them all.

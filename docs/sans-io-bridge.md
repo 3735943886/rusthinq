@@ -193,8 +193,11 @@ The same rules hold for every sans-IO core (`rusthinq-protocol`, `-broker`, `-ce
   tracing or log under one of them. The `wasm32-unknown-unknown` builds after it catch what
   needs the OS; the `cargo tree` check also catches what compiles anywhere.
 - **Behaviour both hosts must have is tested once, on both.** The runtime's is
-  `rusthinq-runtime/tests/host-scenarios.json`, run by the daemon's and the wasm host. The
-  bridge gets the same once the daemon runs on `link`.
+  `rusthinq-runtime/tests/host-scenarios.json`, the bridge's
+  `rusthinq-cloud/tests/bridge-scenarios.json` (bridging both ways, LG reconnects, disable and
+  enable, unpair, logout, the appliance leaving), each run by the daemon's host
+  (`rusthinq-app/tests/host_conformance.rs`, `bridge_conformance.rs`) and the wasm host
+  (`js/conformance.test.mjs`, `js/lg-conformance.test.mjs`) against their own fake LG.
 
 `link` is one module per concern: `link/mod.rs` (the API, the inputs and the flow driver),
 `account_jobs.rs` (sign-in, renewal, logout and the credential store), `operations.rs` (the
