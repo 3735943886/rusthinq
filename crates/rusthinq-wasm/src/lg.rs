@@ -48,7 +48,7 @@ use rusthinq_broker::{Event, SessionId};
 use rusthinq_cloud::{
     account::Credentials,
     bridge::Local,
-    firmware::{Hosts, Route},
+    firmware::{self, Hosts, Route},
     link::{self, Appliance, Bridge, Command, Output, Pair, Socket, Uplink},
 };
 use rusthinq_protocol::client_hello::Hello;
@@ -339,7 +339,7 @@ impl Lg {
                     receipt,
                 } => {
                     if let Err(error) = self.firmware.learn_payload(&payload, millis(now)) {
-                        refused.push((receipt, local.device.clone(), error));
+                        refused.push((receipt, firmware::refused(&local.device, &error)));
                         continue;
                     }
                     let target = SessionId {
@@ -359,7 +359,7 @@ impl Lg {
                     receipt,
                 } => {
                     if let Err(error) = self.firmware.learn_payload(&payload, millis(now)) {
-                        refused.push((receipt, local.device.clone(), error));
+                        refused.push((receipt, firmware::refused(&local.device, &error)));
                         continue;
                     }
                     let target = SessionId {
@@ -392,13 +392,7 @@ impl Lg {
                 Output::Log(log) => out.push(json!({ "event": log_event(&log) })),
             }
         }
-        for (receipt, device, error) in refused {
-            let log = rusthinq_cloud::effects::Log {
-                level: link::Level::Warn,
-                device: Some(device),
-                message: "LG command refused by the firmware relay".into(),
-                fields: json!({ "error": format!("{error:?}") }),
-            };
+        for (receipt, log) in refused {
             out.push(json!({ "event": log_event(&log) }));
             self.bridge.delivered(receipt, link::Delivery::Failed, now);
         }

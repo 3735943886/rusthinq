@@ -781,6 +781,7 @@ pub(crate) fn effect_json(effect: Effect) -> (Kind, Value) {
                 "body": request.body,
                 "timeout_ms": millis(request.timeout.unwrap_or(rusthinq_cloud::api::TIMEOUT)),
                 "limit": rusthinq_cloud::api::LIMIT,
+                "connect_ms": millis(rusthinq_cloud::api::CONNECT),
             }}),
         ),
         Effect::Sleep(duration) => (Kind::Sleep, json!({ "sleep": millis(duration) })),

@@ -3,8 +3,8 @@
 // connections serve `lg_connect`, `lg_write` and `lg_close`. RuntimeHost (`runtime.mjs`)
 // drives both; the core decides everything else.
 //
-// HTTPS follows the daemon's client: no redirects followed, 10 s to connect, and the limits
-// each request carries (the core's: its deadline and the most a response may hold). A failed
+// HTTPS follows the daemon's client: no redirects followed, and the limits each request carries
+// (the core's: how long to connect, its deadline and the most a response may hold). A failed
 // status is answered with whatever was read.
 import crypto from 'node:crypto';
 import https from 'node:https';
@@ -15,8 +15,9 @@ const base64 = (bytes) => Buffer.from(bytes).toString('base64');
 const fromBase64 = (text) => Buffer.from(text, 'base64');
 
 /** One HTTPS exchange: `{response: {status, body}}` or `{error: {kind}}`. The core checked
- * the request (HTTPS, its size) and set `timeout_ms` and `limit`; this keeps to them. */
-export function send({ method, url, headers, body, timeout_ms, limit }, { request = https.request } = {}) {
+ * the request (HTTPS, its size) and set `connect_ms`, `timeout_ms` and `limit`; this keeps to
+ * them (`connect_ms` bounds any stall, the connection's included). */
+export function send({ method, url, headers, body, connect_ms, timeout_ms, limit }, { request = https.request } = {}) {
   let target;
   try {
     target = new URL(url);
@@ -55,7 +56,7 @@ export function send({ method, url, headers, body, timeout_ms, limit }, { reques
       response.on('end', () => done({ response: { status, body: base64(Buffer.concat(chunks)) } }));
       response.on('error', () => done(success ? { error: { kind: 'network' } } : { response: { status, body: base64(Buffer.concat(chunks)) } }));
     });
-    req.setTimeout(10_000, () => done({ error: { kind: 'network' } }));
+    req.setTimeout(connect_ms, () => done({ error: { kind: 'network' } }));
     req.on('error', () => done({ error: { kind: 'network' } }));
     req.end(body ?? undefined);
   });
@@ -160,21 +161,18 @@ export class LgSockets {
       minVersion: 'TLSv1.2',
       rejectUnauthorized: true,
     });
-    const entry = { socket, timer: null };
+    const entry = { socket };
     this.#sockets.set(conn, entry);
     const end = (error, rejected = false) => {
       if (!this.#sockets.has(conn)) return;
       this.#sockets.delete(conn);
-      clearTimeout(entry.timer);
       socket.destroy();
       this.#report(conn, { event: 'closed', error, rejected });
     };
-    entry.timer = setTimeout(() => end('cloud TCP/TLS connect timed out'), 10_000);
-    entry.timer.unref?.();
+    // No timer of its own: the bridge closes a connection that takes too long.
     socket.once('connect', () => { tcp = true; });
     socket.once('secureConnect', () => {
       state = 'open';
-      clearTimeout(entry.timer);
       if (this.#sockets.has(conn)) this.#report(conn, { event: 'connected' });
     });
     socket.on('data', (data) => {
@@ -200,7 +198,6 @@ export class LgSockets {
     const entry = this.#sockets.get(conn);
     if (!entry) return;
     this.#sockets.delete(conn);
-    clearTimeout(entry.timer);
     entry.socket.destroy();
   }
 
