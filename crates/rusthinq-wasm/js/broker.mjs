@@ -121,6 +121,12 @@ export class ApplianceBroker {
     });
   }
 
+  /** The core has work for this connection (the LG bridge's, `{poll: conn}`): run it. */
+  wake(conn) {
+    const connection = this.#connections.get(conn);
+    if (connection) this.#enqueue(connection, () => this.#drain(connection));
+  }
+
   /** Close exactly this session (as the daemon's `close`). */
   close(session) {
     const { conn, event } = this.#engine.call('session_close', session);

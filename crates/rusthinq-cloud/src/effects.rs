@@ -25,8 +25,14 @@ pub enum Effect {
     Random(usize),
     /// The host's clock and the wall clock.
     Now,
-    /// A new P-256 key pair and a CSR for `CN=*.clip.com, O=LGE, C=KR`, signed with SHA-256.
-    Generate,
+    /// A new private key, as PKCS#8 PEM, and its public key (SubjectPublicKeyInfo, DER).
+    Key(KeyKind),
+    /// A SHA-256 signature of `data` with `private` (PEM from [`Effect::Key`]): ECDSA in DER
+    /// for P-256, PKCS#1 v1.5 for RSA. The certificate request around it is built here.
+    Sign {
+        private: String,
+        data: Vec<u8>,
+    },
     /// RSA PKCS#1 v1.5 encryption of `plain` with LG's OTP public key (PEM or base64 DER; 2048,
     /// 3072 or 4096 bits). A key over 8 KB or of another size is `Error::InvalidInput`.
     Encrypt {
@@ -35,6 +41,8 @@ pub enum Effect {
     },
     /// A check that needs X.509 and key parsing.
     Verify(Check),
+    /// What only the embedding [`Bridge`](crate::link::Bridge) knows; it answers this itself.
+    Link(crate::link::Query),
 }
 /// The host's answer to an [`Effect`], of the same kind.
 #[derive(Debug)]
@@ -43,9 +51,29 @@ pub enum Answer {
     Slept,
     Random(Vec<u8>),
     Now { clock: Duration, unix_ms: u64 },
-    Generated(Result<KeyPair, Error>),
+    Key(Result<Key, Error>),
+    Signed(Result<Vec<u8>, Error>),
     Encrypted(Result<Vec<u8>, Error>),
     Verified(Result<(), Error>),
+    Link(crate::link::Reply),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyKind {
+    /// For an appliance's LG certificate.
+    P256,
+    /// For the account observer's certificate.
+    Rsa2048,
+}
+/// A key from the host: PKCS#8 PEM, and the public key as SubjectPublicKeyInfo DER.
+#[derive(Clone)]
+pub struct Key {
+    pub private: String,
+    pub public: Vec<u8>,
+}
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Key(<redacted>)")
+    }
 }
 /// PEM text: PKCS#8 private key, SubjectPublicKeyInfo public key, PKCS#10 request.
 #[derive(Clone)]
@@ -118,11 +146,33 @@ impl Io {
             _ => Err(Error::Crypto),
         }
     }
-    pub(crate) async fn generate(&self) -> Result<KeyPair, Error> {
-        match self.effect(Effect::Generate).await {
-            Answer::Generated(result) => result,
-            _ => Err(Error::Crypto),
-        }
+    /// A new key of `kind` and its certificate request for `subject`: the host makes the key
+    /// and the signature, the request is built here.
+    pub(crate) async fn generate(
+        &self,
+        kind: KeyKind,
+        subject: &[(&str, &str)],
+    ) -> Result<KeyPair, Error> {
+        let key = match self.effect(Effect::Key(kind)).await {
+            Answer::Key(result) => result?,
+            _ => return Err(Error::Crypto),
+        };
+        let info =
+            rusthinq_certificates::request_info(subject, &key.public).map_err(|_| Error::Crypto)?;
+        let effect = Effect::Sign {
+            private: key.private.clone(),
+            data: info.clone(),
+        };
+        let signature = match self.effect(effect).await {
+            Answer::Signed(result) => result?,
+            _ => return Err(Error::Crypto),
+        };
+        Ok(KeyPair {
+            csr: rusthinq_certificates::request_pem(&info, &signature)
+                .map_err(|_| Error::Crypto)?,
+            public: rusthinq_certificates::public_pem(&key.public).map_err(|_| Error::Crypto)?,
+            private: key.private,
+        })
     }
     pub(crate) async fn encrypt(&self, key: &str, plain: Vec<u8>) -> Result<Vec<u8>, Error> {
         let effect = Effect::Encrypt {
@@ -197,7 +247,7 @@ impl<T: Send + 'static> Task<T> {
 }
 /// Runs `task` inside another flow, passing its effects through to that flow's host. `None` if
 /// it stalled.
-pub(crate) async fn run_inline<T>(io: &Io, mut task: Task<T>) -> Option<T> {
+pub async fn run_inline<T>(io: &Io, mut task: Task<T>) -> Option<T> {
     let mut answer = None;
     loop {
         match task.resume(answer.take()) {

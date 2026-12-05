@@ -1,11 +1,5 @@
 //! Read-only, caller-owned account notification subscription. Never provisions appliances.
 use crate::cloud::Error;
-use openssl::{
-    hash::MessageDigest,
-    pkey::PKey,
-    rsa::Rsa,
-    x509::{X509NameBuilder, X509Req},
-};
 pub use rusthinq_cloud::api::Subscription;
 use rusthinq_cloud::notifications::{self as core, Observer, Output};
 use serde_json::{Value, json};
@@ -15,26 +9,18 @@ use tokio::{
     sync::{mpsc, watch},
     time::{Instant, sleep_until, timeout},
 };
+/// The account observer's key and certificate request: RSA 2048, `CN=AWS IoT Certificate,
+/// O=Amazon`. The request is the core's (`rusthinq_certificates`); key and signature OpenSSL's.
 pub fn identity() -> Result<(String, String), Error> {
-    let key = PKey::from_rsa(Rsa::generate(2048).map_err(|_| Error::Crypto)?)
-        .map_err(|_| Error::Crypto)?;
-    let mut name = X509NameBuilder::new().map_err(|_| Error::Crypto)?;
-    name.append_entry_by_text("CN", "AWS IoT Certificate")
-        .map_err(|_| Error::Crypto)?;
-    name.append_entry_by_text("O", "Amazon")
-        .map_err(|_| Error::Crypto)?;
-    let mut csr = X509Req::builder().map_err(|_| Error::Crypto)?;
-    csr.set_subject_name(&name.build())
-        .map_err(|_| Error::Crypto)?;
-    csr.set_pubkey(&key).map_err(|_| Error::Crypto)?;
-    csr.sign(&key, MessageDigest::sha256())
-        .map_err(|_| Error::Crypto)?;
-    Ok((
-        String::from_utf8(key.private_key_to_pem_pkcs8().map_err(|_| Error::Crypto)?)
-            .map_err(|_| Error::Crypto)?,
-        String::from_utf8(csr.build().to_pem().map_err(|_| Error::Crypto)?)
-            .map_err(|_| Error::Crypto)?,
-    ))
+    let key = crate::pairing::key(rusthinq_cloud::effects::KeyKind::Rsa2048)?;
+    let info = rusthinq_certificates::request_info(
+        &[("CN", "AWS IoT Certificate"), ("O", "Amazon")],
+        &key.public,
+    )
+    .map_err(|_| Error::Crypto)?;
+    let signature = crate::pairing::sign(&key.private, &info)?;
+    let csr = rusthinq_certificates::request_pem(&info, &signature).map_err(|_| Error::Crypto)?;
+    Ok((key.private, csr))
 }
 fn invalid() -> io::Error {
     io::Error::new(

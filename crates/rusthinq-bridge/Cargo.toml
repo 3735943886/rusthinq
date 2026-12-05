@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 rusthinq-protocol = { path = "../rusthinq-protocol" }
 rusthinq-cloud = { path = "../rusthinq-cloud" }
+rusthinq-certificates = { path = "../rusthinq-certificates" }
 serde_json.workspace = true
 url = "2"
 rusthinq-server = { path = "../rusthinq-server" }

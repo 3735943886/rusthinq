@@ -30,6 +30,8 @@ export declare class ApplianceBroker {
   serve(socket: Socket, options?: { protocol?: 'thinq1' | 'thinq2' }): number | null;
   /** Rejects with RusthinqError (e.g. 'stale_session') before queueing. */
   send(session: Session, payload: string): Promise<Delivery>;
+  /** The core has work for this connection (the LG bridge's): run it. */
+  wake(conn: number): void;
   close(session: Session): void;
   destroy(conn: number): void;
   stop(): void;

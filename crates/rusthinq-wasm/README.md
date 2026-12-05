@@ -35,8 +35,7 @@ const { outputs, error } = engine.invoke({ id: 'dev1', generation, function: '__
   the broker core: `broker.serve(socket)` for each accepted (TLS) socket (ThinQ2 MQTT;
   `broker.serve(socket, { protocol: 'thinq1' })` for ThinQ1), `broker.send(session,
   payload)` for commands, events through `onEvent`. TLS, listening and ports stay with the
-  host (ThinQ1-era appliances need Node's legacy TLS settings). The LG cloud bridge is
-  below. Types are in `js/broker.d.mts`.
+  host (ThinQ1-era appliances need Node's legacy TLS settings). The LG bridge is below. Types are in `js/broker.d.mts`.
 - **The whole runtime.** `js/runtime.mjs` adds sessions, driver selection, timers, `on_drop`,
   reload and storage on top: `RuntimeHost.open(engine, { load, save, onPublish })`, then
   `host.serve(socket)` and `host.command(device, prop, value)`. `save` must replace the bytes
@@ -53,17 +52,21 @@ const { outputs, error } = engine.invoke({ id: 'dev1', generation, function: '__
   their certificate) and ThinQ1's XML requests, whose metadata goes to `onMetadata`:
   `https.createServer(tlsOptions(authority, name), https(authority, { hostname: name },
   { onMetadata: (m) => host.metadata(m) }))`. Types are in `js/https.d.mts`.
-- **The LG bridge.** The `cloud_*`, `bridge_*` and `notify_*` ops (`src/cloud.rs`) carry the
-  daemon's bridge cores (`rusthinq-cloud`): the cloud session per appliance, the HTTP API as
-  flows that ask the host for effects (a request, a sleep, random bytes, the time, a P-256 key and
-  CSR, RSA encryption, an X.509 check), the renewal schedule, reconnect backoff, command routing,
-  the registry and the account notification subscription. Sockets, TLS with the pairing
-  certificate, HTTPS and the keys are the host's. There is no JS module for it yet:
-  `tests/cloud.rs` answers the effects the way a host does.
+- **The LG bridge.** With an `lg` option, `RuntimeHost` runs the daemon's bridge too, so the
+  ThinQ app keeps working: `lg: { country, load, savePairings, saveCredentials }`, then
+  `host.lg('sign_in_url')`, `host.lg('sign_in', { callback })`, `host.lg('pair', { device,
+  alias })`, `enable`, `unpair`, `logout`, and `host.lgStatus()`. The core is
+  `rusthinq_cloud::link` (account, pairings, operations, one cloud session per appliance) inside
+  the runtime (`src/lg.rs`); `js/cloud.mjs` answers what it asks of Node (HTTPS, keys,
+  signatures, RSA, X.509 checks) and opens LG's TLS connections. The saved pairings and
+  credentials hold device keys and the account's token: keep them private. The lower-level
+  `cloud_*`, `bridge_*` and `notify_*` ops (`src/cloud.rs`) remain for hosts that want the
+  pieces; `tests/cloud.rs` answers their effects the way a host does.
 - `examples/jsonl.rs` runs the same request handling natively. `js/test.mjs` checks that
   wasm and native answer identically, over every driver when `RUSTHINQ_SCRIPTS_CHECKOUT` is
   set. `js/broker.test.mjs` runs simulated appliances over real TCP sockets through the wasm
-  broker, and `js/runtime.test.mjs` with drivers on top. `js/conformance.test.mjs`
+  broker, `js/runtime.test.mjs` with drivers on top, and `js/lg.test.mjs` the LG bridge
+  against a simulated LG. `js/conformance.test.mjs`
   runs the scenarios of `rusthinq-runtime/tests/host-scenarios.json`, which the daemon's host
   runs too (`rusthinq-app/tests/host_conformance.rs`): a behaviour both hosts must have belongs
   there. `scripts/check-0.2.sh` runs them all.

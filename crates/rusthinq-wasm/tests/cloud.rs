@@ -273,3 +273,35 @@ fn a_notification_subscription_handshakes_and_acknowledges() {
     );
     assert_eq!(ended["ended"]["kind"], "timed_out");
 }
+
+#[test]
+fn the_observer_identity_asks_for_a_key_and_a_signature_and_builds_the_request() {
+    let mut engine = Engine::default();
+    call(
+        &mut engine,
+        json!({ "op": "cloud_client", "client": "a", "country": "KR", "client_id": "c".repeat(64) }),
+    );
+    let started = call(
+        &mut engine,
+        json!({ "op": "cloud_flow", "task": "i", "client": "a", "flow": "observer_identity" }),
+    );
+    assert_eq!(started["effect"], json!({ "key": "rsa2048" }), "{started}");
+    // Any SubjectPublicKeyInfo the host made; a P-256 one here.
+    let spki = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li/hp/m47n60p8D54WK84zV2sxXs7LtkBoN79R9Q==";
+    let signing = call(
+        &mut engine,
+        json!({ "op": "cloud_resume", "task": "i", "answer": { "key": { "private": "PEM", "public": spki } } }),
+    );
+    assert_eq!(signing["effect"]["sign"]["private"], "PEM");
+    assert!(signing["effect"]["sign"]["data"].is_string());
+    let done = call(
+        &mut engine,
+        json!({ "op": "cloud_resume", "task": "i", "answer": { "signed": STANDARD.encode([0x30, 6, 2, 1, 1, 2, 1, 1]) } }),
+    );
+    assert_eq!(done["done"]["ok"]["private_key"], "PEM");
+    let csr = done["done"]["ok"]["csr"].as_str().unwrap();
+    assert!(
+        csr.starts_with("-----BEGIN CERTIFICATE REQUEST-----\n"),
+        "{csr}"
+    );
+}

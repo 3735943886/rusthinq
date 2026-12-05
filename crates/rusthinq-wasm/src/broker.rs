@@ -6,13 +6,14 @@
 //! the host must close. Bytes travel as base64. The host follows the action rules of
 //! `rusthinq_broker::Connection`: run actions in order, and after a successful `write`
 //! call `conn_poll` until it returns no actions. When the core ends a connection, the
-//! same response carries the close sequence and `ended: true`. The cloud bridge is not
-//! offered here.
-use crate::{Failure, failure, invalid, string, unsigned};
+//! same response carries the close sequence and `ended: true`. The LG bridge (`lg.rs`)
+//! commands sessions through here too: its work for a connection is handed out by the next
+//! `conn_poll`, and its receipts never reach the host.
+use crate::{Failure, failure, invalid, lg::RECEIPTS, string, unsigned};
 use base64::Engine as _;
 use rusthinq_broker::{
-    Action, Clock, Connection, Delivery, Disconnect, Event, Protocol, Registry, Reject, Sample,
-    SessionId, Settings, Thinq1Connection, encode_publish,
+    Action, Bridge, Clock, Connection, Delivery, Disconnect, Event, Protocol, Registry, Reject,
+    Sample, SessionId, Settings, Thinq1Connection, encode_publish,
 };
 use rusthinq_protocol::thinq1;
 use serde_json::{Map, Value, json};
@@ -94,6 +95,12 @@ pub struct Broker {
     next: u32,
     /// What the runtime has not taken yet, when one is open.
     events: Option<Events>,
+    /// The LG bridge's work for a connection, handed out by its next poll.
+    deferred: HashMap<u32, Vec<Action<u32>>>,
+    /// Each connection's clock, as its host last gave it.
+    clocks: HashMap<u32, Duration>,
+    /// How the bridge's commands went, for the bridge.
+    pub(crate) bridged: VecDeque<(u64, Delivery)>,
 }
 /// Transport events for the runtime, bounded; what does not fit is counted.
 struct Events {
@@ -117,6 +124,9 @@ impl Default for Broker {
             connections: HashMap::new(),
             next: 0,
             events: None,
+            deferred: HashMap::new(),
+            clocks: HashMap::new(),
+            bridged: VecDeque::new(),
         }
     }
 }
@@ -166,9 +176,84 @@ impl Broker {
             .map_or(0, |events| std::mem::take(&mut events.lost))
     }
     pub(crate) fn pending(&self) -> bool {
-        self.events
-            .as_ref()
-            .is_some_and(|events| !events.queue.is_empty() || events.lost > 0)
+        !self.bridged.is_empty()
+            || self
+                .events
+                .as_ref()
+                .is_some_and(|events| !events.queue.is_empty() || events.lost > 0)
+    }
+    /// A bridge command (`payload`) or state change for this session, done by the connection's
+    /// next poll; its connection, or `None` when it failed at once.
+    pub(crate) fn bridge(
+        &mut self,
+        target: &SessionId,
+        generation: u64,
+        payload: Option<&[u8]>,
+        active: bool,
+        receipt: u64,
+    ) -> Option<u32> {
+        let Broker {
+            registry,
+            connections,
+            deferred,
+            clocks,
+            bridged,
+            ..
+        } = self;
+        let found = registry.as_ref().and_then(|registry| {
+            let conn = registry.route(target).ok()?.handle;
+            match connections.get_mut(&conn)? {
+                Conn::Thinq2(connection) => Some((registry, conn, connection)),
+                Conn::Thinq1(_) => None,
+            }
+        });
+        let Some((registry, conn, connection)) = found else {
+            bridged.push_back((receipt, Delivery::Failed));
+            return None;
+        };
+        let now = clocks.get(&conn).copied().unwrap_or_default();
+        let command = Bridge {
+            target: target.clone(),
+            generation,
+            payload,
+            active,
+        };
+        let actions = connection.bridge(registry, command, receipt, now);
+        deferred.entry(conn).or_default().extend(actions);
+        Some(conn)
+    }
+    /// An LG command for a ThinQ1 session, done by the connection's next poll.
+    pub(crate) fn thinq1(
+        &mut self,
+        target: &SessionId,
+        payload: &[u8],
+        receipt: u64,
+    ) -> Option<u32> {
+        let Ok(encoded) = frame(Protocol::ThinQ1, &target.device, payload, &self.settings) else {
+            self.bridged.push_back((receipt, Delivery::Failed));
+            return None;
+        };
+        let Broker {
+            registry,
+            connections,
+            deferred,
+            bridged,
+            ..
+        } = self;
+        let found = registry.as_ref().and_then(|registry| {
+            let conn = registry.route(target).ok()?.handle;
+            match connections.get_mut(&conn)? {
+                Conn::Thinq1(connection) => Some((registry, conn, connection)),
+                Conn::Thinq2(_) => None,
+            }
+        });
+        let Some((registry, conn, connection)) = found else {
+            bridged.push_back((receipt, Delivery::Failed));
+            return None;
+        };
+        let actions = connection.command(registry, encoded, payload.to_vec(), receipt);
+        deferred.entry(conn).or_default().extend(actions);
+        Some(conn)
     }
     pub(crate) fn take_event(&mut self) -> Option<Event> {
         self.events.as_mut()?.queue.pop_front()
@@ -290,8 +375,16 @@ fn actions(broker: &mut Broker, id: u32, batch: Vec<Action<u32>>) -> (Vec<Value>
     let mut out = Vec::new();
     for action in batch {
         match action {
-            Action::Write { frame, receipt } => {
-                out.push(json!({ "type": "write", "b64": B64.encode(frame), "receipt": receipt }))
+            // A bridge command's write fails with its connection, which ends the bridge's
+            // session: its receipt is not the host's.
+            Action::Write { frame, receipt } => out.push(json!({
+                "type": "write", "b64": B64.encode(frame),
+                "receipt": receipt.filter(|receipt| *receipt < RECEIPTS),
+            })),
+            Action::Resolve(receipt, how) if receipt >= RECEIPTS => {
+                broker.bridged.push_back((receipt - RECEIPTS, how));
+                // Wakes the runtime, which hands it to the bridge.
+                out.push(json!({ "type": "event", "event": { "type": "bridge_delivery" } }));
             }
             Action::Resolve(receipt, how) => out
                 .push(json!({ "type": "resolve", "receipt": receipt, "delivery": delivery(&how) })),
@@ -324,6 +417,8 @@ fn actions(broker: &mut Broker, id: u32, batch: Vec<Action<u32>>) -> (Vec<Value>
     (out, false)
 }
 fn finish(broker: &mut Broker, id: u32, why: Disconnect) -> (Vec<Value>, bool) {
+    broker.clocks.remove(&id);
+    broker.deferred.remove(&id);
     let Some(mut connection) = broker.connections.remove(&id) else {
         return (Vec::new(), true);
     };
@@ -394,6 +489,7 @@ pub(crate) fn dispatch(
                 Conn::Thinq2(Box::new(Connection::new(generation, settings)))
             };
             broker.connections.insert(id, conn);
+            broker.clocks.insert(id, Duration::ZERO);
             Ok(
                 json!({ "conn": id, "generation": generation, "next_deadline_ms": broker.settings.idle_timeout.as_millis() as u64 }),
             )
@@ -409,6 +505,11 @@ pub(crate) fn dispatch(
         "conn_poll" => (|| {
             let id = conn(request)?;
             let (now, clock) = (now(request)?, clock(request)?);
+            connection(broker, id)?;
+            broker.clocks.insert(id, now);
+            if let Some(batch) = broker.deferred.remove(&id) {
+                return Ok(reply(broker, id, Some(batch)));
+            }
             let (registry, connection) = open(broker, id)?;
             let batch = match connection {
                 Conn::Thinq2(conn) => conn.poll(registry, &id, now, &clock),
@@ -420,6 +521,7 @@ pub(crate) fn dispatch(
             let id = conn(request)?;
             let now = now(request)?;
             let batch = connection(broker, id)?.tick(now);
+            broker.clocks.insert(id, now);
             Ok(reply(broker, id, Some(batch)))
         })(),
         "conn_command" => (|| {

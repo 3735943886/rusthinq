@@ -1,7 +1,7 @@
 //! LG flows run by a scripted host, as a wasm host runs them: no sockets, no runtime.
 use rusthinq_cloud::{
     api::{Client, Error, Gateway, Method, Request, Response},
-    effects::{Answer, Effect, KeyPair, Step, Task},
+    effects::{Answer, Effect, Key, Step, Task},
     pairing::{Check, Material},
 };
 use serde_json::{Value, json};
@@ -15,7 +15,17 @@ struct Host {
     clock: Duration,
     slept: Vec<Duration>,
     encrypted: Vec<Vec<u8>>,
+    signed: Vec<Vec<u8>>,
 }
+/// A P-256 public key (SubjectPublicKeyInfo).
+const P256_SPKI: [u8; 91] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0x6b, 0x17, 0xd1, 0xf2, 0xe1,
+    0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d,
+    0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96, 0x4f, 0xe3, 0x42, 0xe2, 0xfe,
+    0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b,
+    0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
+];
 impl Host {
     fn run<T>(&mut self, mut task: Task<T>) -> T {
         let mut answer = None;
@@ -49,11 +59,15 @@ impl Host {
                 clock: self.clock,
                 unix_ms: 1_577_836_800_000,
             },
-            Effect::Generate => Answer::Generated(Ok(KeyPair {
+            Effect::Key(_) => Answer::Key(Ok(Key {
                 private: "PRIVATE".into(),
-                public: "PUBLIC".into(),
-                csr: "CSR".into(),
+                public: P256_SPKI.to_vec(),
             })),
+            Effect::Sign { private, data } => {
+                assert_eq!(private, "PRIVATE");
+                self.signed.push(data);
+                Answer::Signed(Ok(vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]))
+            }
             Effect::Encrypt { plain, .. } => {
                 self.encrypted.push(plain);
                 Answer::Encrypted(Ok(vec![1, 2, 3]))
@@ -61,6 +75,7 @@ impl Host {
             Effect::Verify(Check::Certificates(_) | Check::Material(..)) => {
                 Answer::Verified(Ok(()))
             }
+            Effect::Link(query) => panic!("{query:?}"),
         }
     }
 }
@@ -186,6 +201,16 @@ fn thinq2_pairing_encrypts_the_otp_envelopes_and_keeps_the_new_key() {
         (private_key.as_str(), sub_topic.as_str()),
         ("PRIVATE", "lime/d")
     );
+    // The request the host signed is the one LG gets.
+    assert_eq!(host.signed.len(), 1);
+    let csr = host.sent.iter().find_map(|r| {
+        let body: Value = serde_json::from_str(r.body.as_deref()?).ok()?;
+        body["csr"].as_str().map(str::to_owned)
+    });
+    assert!(
+        csr.unwrap()
+            .starts_with("-----BEGIN CERTIFICATE REQUEST-----\n")
+    );
     // nonce(8) ‖ otp ‖ sha256 × 3, then nonce(8) ‖ sha256(id).
     assert_eq!(host.encrypted[0].len(), 8 + 3 + 96);
     assert_eq!(host.encrypted[1].len(), 8 + 32);
@@ -197,4 +222,35 @@ fn thinq2_pairing_encrypts_the_otp_envelopes_and_keeps_the_new_key() {
     // The alias LG already has is kept.
     assert_eq!(body["aliasPrefix"], "Kitchen");
     assert_eq!(body["ciphertext"], "AQID");
+}
+
+#[test]
+fn thinq1_setup_posts_to_the_stored_https_server() {
+    // A ThinQ1 material's HTTP server is an https URL; the daemon once refused every one.
+    let material = Material::ThinQ1 {
+        http_server: "https://kr.lgeaic.com:46030".into(),
+        rti_server: "kr.lgeaic.com:47878".into(),
+    };
+    material.check_structure().unwrap();
+    let mut host = Host::default();
+    host.replies.push_back((200, json!(null)));
+    let task = rusthinq_cloud::pairing::thinq1_setup(&material, "d", "M<1>", "201").unwrap();
+    assert_eq!(host.run(task), Ok(()));
+    let sent = &host.sent[0];
+    assert_eq!(
+        sent.url.as_str(),
+        "https://kr.lgeaic.com:46030/lgehadm/api/Device/TotalDeviceInfoSvc"
+    );
+    assert_eq!(sent.headers.get("x-lgedm-deviceid"), Some("d"));
+    assert!(
+        sent.body
+            .as_deref()
+            .unwrap()
+            .contains("<modelName>M&lt;1&gt;</modelName>")
+    );
+    assert_eq!(sent.timeout, Some(Duration::from_secs(10)));
+    host.replies.push_back((500, json!(null)));
+    let task = rusthinq_cloud::pairing::thinq1_setup(&material, "d", "M", "201").unwrap();
+    assert_eq!(host.run(task), Err(Error::Http(500)));
+    assert!(rusthinq_cloud::pairing::thinq1_setup(&material, "", "M", "201").is_err());
 }

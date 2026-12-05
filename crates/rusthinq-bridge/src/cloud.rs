@@ -78,7 +78,7 @@ pub(crate) struct Host {
     epoch: tokio::time::Instant,
 }
 impl Host {
-    fn new() -> Result<Self, Error> {
+    pub(crate) fn new() -> Result<Self, Error> {
         let http = Http::builder()
             .https_only(true)
             .dns_resolver(crate::resolver::dns_resolver())
@@ -123,11 +123,14 @@ impl Host {
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or_default(),
             },
-            Effect::Generate => Answer::Generated(crate::pairing::generate()),
+            Effect::Key(kind) => Answer::Key(crate::pairing::key(kind)),
+            Effect::Sign { private, data } => Answer::Signed(crate::pairing::sign(&private, &data)),
             Effect::Encrypt { key, plain } => {
                 Answer::Encrypted(crate::pairing::encrypt(&key, &plain))
             }
             Effect::Verify(check) => Answer::Verified(crate::pairing::verify(&check)),
+            // Only the link's own flows ask it; it answers them itself.
+            Effect::Link(_) => Answer::Link(rusthinq_cloud::link::Reply::Done),
         }
     }
     /// A failed status wins over a failure reading its body.

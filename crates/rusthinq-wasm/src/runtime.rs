@@ -13,11 +13,15 @@
 //! and `more` (call `runtime_step` again soon), `next_deadline_ms` and `stopped`. One driver
 //! job runs per `runtime_step`, so the host can serve its sockets in between. Broker events
 //! are queued here as connections produce them and taken by the next step.
+//!
+//! The LG bridge, once `lg_open`ed, runs here too; its ops and `out` items are in `lg.rs`.
 use crate::{
-    Engine, Failure, boolean, broker::Broker, engine_error, failure, invalid, string, unsigned,
+    Engine, Failure, boolean, broker::Broker, engine_error, failure, invalid, lg::Lg, string,
+    unsigned,
 };
 use base64::Engine as _;
 use rusthinq_broker::{Delivery, Metadata, Protocol, Reject, SessionId};
+use rusthinq_cloud::link;
 use rusthinq_lifecycle::{Action, Device, SessionKey};
 use rusthinq_runtime::{
     Context, Event,
@@ -90,6 +94,10 @@ struct State {
     token: Token,
     /// As the daemon's worker: a larger input is refused before it is queued.
     input_bytes: usize,
+    /// The LG bridge, once opened.
+    lg: Option<Box<Lg>>,
+    /// The host's clock as the current op gave it.
+    clock: link::Now,
 }
 impl State {
     fn token(&mut self) -> Token {
@@ -237,8 +245,14 @@ impl Host for Access<'_> {
                 self.close(&session);
                 self.state.closing.push((session.generation, step));
             }
-            Job::Deregister { .. } => {
-                return Err(Refused::Other("the LG bridge is not offered here".into()));
+            Job::Deregister { step } => {
+                let clock = self.state.clock;
+                let lg = self
+                    .state
+                    .lg
+                    .as_mut()
+                    .ok_or_else(|| Refused::Other("the LG bridge is not open".into()))?;
+                lg.deregister(step, clock);
             }
             Job::Attach {
                 binding,
@@ -314,6 +328,19 @@ impl Host for Access<'_> {
         self.state
             .out
             .push(json!({ "reply": { "request": request, "error": error, "result": result } }));
+    }
+    fn quiesce(&mut self, id: &str, incarnation: Option<u64>) -> Result<bool, String> {
+        match self.state.lg.as_mut() {
+            Some(lg) => lg.bridge.quiesce(id, incarnation),
+            None => Ok(false),
+        }
+    }
+    fn ready(&mut self, id: &SessionId, deploy: &Value) -> Result<(), String> {
+        let clock = self.state.clock;
+        if let Some(lg) = self.state.lg.as_mut() {
+            lg.ready(id, deploy, clock);
+        }
+        Ok(())
     }
 }
 fn prepare(
@@ -454,26 +481,117 @@ impl Open {
         let Open { core, host: state } = self;
         core.input(&mut Access { state, broker }, input, now);
     }
-    fn reply(&mut self, broker: &Broker) -> Value {
+    fn reply(&mut self, broker: &mut Broker) -> Value {
+        self.bridge(broker);
         // A session without a connection has ended already: nothing else will bring a step.
         let pending = broker.pending()
             || !self.host.jobs.is_empty()
             || self.host.closing.iter().any(|(id, _)| ended(broker, *id));
+        let lg = self
+            .host
+            .lg
+            .as_ref()
+            .and_then(|lg| lg.bridge.next_deadline());
+        let deadline = [self.core.next_deadline(), lg].into_iter().flatten().min();
         json!({
             "out": std::mem::take(&mut self.host.out),
             "more": pending,
-            "next_deadline_ms": self.core.next_deadline().map(|at| at.as_millis() as u64),
+            "next_deadline_ms": deadline.map(|at| at.as_millis() as u64),
             "stopped": self.core.stopped(),
         })
     }
+    /// Tell the bridge what the runtime knows, carry out what it said, and give the runtime
+    /// the deregistrations it finished, until nothing more comes of it.
+    fn bridge(&mut self, broker: &mut Broker) {
+        let clock = self.host.clock;
+        let now = Now {
+            mono: clock.mono,
+            unix_secs: clock.unix_ms / 1000,
+        };
+        loop {
+            let facts = self.facts();
+            let Some(lg) = self.host.lg.as_mut() else {
+                return;
+            };
+            lg.appliances(facts, clock);
+            let steps = lg.flush(broker, &mut self.host.out);
+            if steps.is_empty() {
+                return;
+            }
+            for (step, result) in steps {
+                self.input(broker, Input::Step { step, result }, now);
+            }
+        }
+    }
+    /// What the bridge needs to know of each appliance.
+    fn facts(&self) -> BTreeMap<String, link::Appliance> {
+        let metadata = &self.core.state().metadata;
+        self.host
+            .devices
+            .iter()
+            .map(|device| {
+                let id = &device.entry.id;
+                let session = device.session.map(|session| session.generation);
+                let meta = metadata
+                    .get(id)
+                    .filter(|meta| meta.incarnation == device.entry.incarnation);
+                let chosen = self
+                    .host
+                    .models
+                    .get(id)
+                    .filter(|(key, _, _)| Some(key.generation) == session);
+                let nonempty = |text: &String| (!text.is_empty()).then(|| text.clone());
+                let appliance = link::Appliance {
+                    incarnation: device.entry.incarnation,
+                    online: device.online,
+                    removing: device.removal.is_some(),
+                    session,
+                    model: chosen
+                        .map(|(_, model, _)| model.clone())
+                        .or_else(|| meta.and_then(|meta| nonempty(&meta.model_name))),
+                    device_type: meta.and_then(|meta| nonempty(&meta.device_type)),
+                    thinq2: chosen
+                        .map(|(_, _, thinq2)| *thinq2)
+                        .or(meta.map(|meta| meta.thinq2)),
+                    driver: self
+                        .host
+                        .states
+                        .get(id)
+                        .is_some_and(|(key, _, _)| Some(key.generation) == session),
+                };
+                (id.clone(), appliance)
+            })
+            .collect()
+    }
     /// What became ready outside the core.
     fn gather(&mut self, broker: &mut Broker, now: Now) {
+        let clock = self.host.clock;
         let lost = broker.take_lost();
         while let Some(event) = broker.take_event() {
+            if let Some(lg) = self.host.lg.as_mut() {
+                lg.event(&event, clock);
+            }
             self.input(broker, Input::Transport(event), now);
         }
         if lost > 0 {
+            if let Some(lg) = self.host.lg.as_mut() {
+                lg.bridge.lost(clock);
+            }
             self.input(broker, Input::Lost(lost), now);
+        }
+        while let Some((receipt, delivery)) = broker.bridged.pop_front() {
+            if let Some(lg) = self.host.lg.as_mut() {
+                lg.bridge
+                    .delivered(receipt, crate::lg::delivery(delivery), clock);
+            }
+        }
+        if let Some(lg) = self.host.lg.as_mut()
+            && lg
+                .bridge
+                .next_deadline()
+                .is_some_and(|deadline| deadline <= clock.mono)
+        {
+            lg.bridge.tick(clock);
         }
         let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.host.closing)
             .into_iter()
@@ -630,6 +748,26 @@ pub(crate) fn dispatch(
             Slot::Open(open) => Ok(devices(open)),
             _ => Err(not_open()),
         },
+        "lg_open" => with(runtime, broker, request, |open, _, _| {
+            if open.host.lg.is_some() {
+                return Err(failure("already_open", "the LG bridge is open"));
+            }
+            open.host.lg = Some(Box::new(Lg::open(request, open.host.clock)?));
+            Ok(())
+        }),
+        "lg_command" => with_lg(runtime, broker, request, Lg::command),
+        "lg_answer" => with_lg(runtime, broker, request, Lg::answer),
+        "lg_stored" => with_lg(runtime, broker, request, Lg::stored),
+        "lg_socket" => with_lg(runtime, broker, request, Lg::socket),
+        "lg_status" => match runtime {
+            Slot::Open(open) => open
+                .host
+                .lg
+                .as_ref()
+                .map(|lg| lg.status())
+                .ok_or_else(lg_not_open),
+            _ => Err(not_open()),
+        },
         _ => return None,
     })
 }
@@ -656,8 +794,29 @@ fn with(
         return Err(not_open());
     };
     let now = now(request)?;
+    open.host.clock = link::Now {
+        mono: now.0.mono,
+        unix_ms: now.1,
+    };
     run(open, broker, now)?;
     Ok(open.reply(broker))
+}
+fn lg_not_open() -> Failure {
+    failure("not_open", "the LG bridge is not open")
+}
+/// An op of the open bridge; it answers like `runtime_step`.
+fn with_lg(
+    runtime: &mut Slot,
+    broker: &mut Broker,
+    request: &Map<String, Value>,
+    run: impl FnOnce(&mut Lg, &Map<String, Value>, link::Now) -> Result<(), Failure>,
+) -> Result<Value, Failure> {
+    with(runtime, broker, request, |open, broker, (now, _)| {
+        open.gather(broker, now);
+        let clock = open.host.clock;
+        let lg = open.host.lg.as_mut().ok_or_else(lg_not_open)?;
+        run(lg, request, clock)
+    })
 }
 /// Reserve a generation block first: numbers never repeat across restarts, so nothing is
 /// admitted until the host confirmed the write (`runtime_stored`).
@@ -719,7 +878,7 @@ fn stored(
     broker: &mut Broker,
     request: &Map<String, Value>,
 ) -> Result<Value, Failure> {
-    let (now, _) = now(request)?;
+    let (now, unix_ms) = now(request)?;
     let result = match request.get("error") {
         None | Some(Value::Null) => Ok(()),
         Some(_) => Err(std::io::Error::other(string(request, "error")?.to_owned())),
@@ -727,6 +886,10 @@ fn stored(
     let opening = match std::mem::take(slot) {
         Slot::Opening(opening) => opening,
         Slot::Open(mut open) => {
+            open.host.clock = link::Now {
+                mono: now.mono,
+                unix_ms,
+            };
             open.input(broker, Input::Stored(result), now);
             let reply = open.reply(broker);
             *slot = Slot::Open(open);
@@ -755,6 +918,10 @@ fn stored(
         core,
         host: State {
             input_bytes,
+            clock: link::Now {
+                mono: now.mono,
+                unix_ms,
+            },
             ..State::default()
         },
     };
