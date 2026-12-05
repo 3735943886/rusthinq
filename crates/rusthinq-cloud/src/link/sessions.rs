@@ -310,27 +310,38 @@ impl Bridge {
                         crate::pairing::thinq1_setup(&material, device, model, device_type)
                     });
                 match task {
-                    Ok(task) => {
-                        if let Some(link) = self.links.get_mut(device) {
-                            link.state = State::Setup {
-                                local: local.clone(),
-                                generation,
-                            };
-                        }
-                        self.setups.insert(
-                            device.into(),
-                            Running {
-                                task: task.map(Done::Setup),
-                                wait: Wait::Running,
-                            },
-                        );
-                        self.drive(Slot::Setup(device.into()), None);
-                    }
+                    Ok(task) => self.setup(device, local, generation, task),
                     Err(_) => self.failed_start(device, local, generation),
                 }
             }
-            Material::ThinQ2 { .. } => self.connect(device, local, generation),
+            // Every host connects only with material valid now: checked here, once, before
+            // each connection.
+            Material::ThinQ2 { .. } => {
+                let check = Check::Material(material, true);
+                let task = Task::new(move |io| async move { io.verify(check).await });
+                self.setup(device, local, generation, task)
+            }
         }
+    }
+    /// What must be done before connecting: [`Self::setup_done`] connects.
+    fn setup(
+        &mut self,
+        device: &str,
+        local: Local,
+        generation: u64,
+        task: Task<Result<(), api::Error>>,
+    ) {
+        if let Some(link) = self.links.get_mut(device) {
+            link.state = State::Setup { local, generation };
+        }
+        self.setups.insert(
+            device.into(),
+            Running {
+                task: task.map(Done::Setup),
+                wait: Wait::Running,
+            },
+        );
+        self.drive(Slot::Setup(device.into()), None);
     }
     pub(super) fn failed_start(&mut self, device: &str, local: Local, generation: u64) {
         if let Some(link) = self.links.get_mut(device) {
@@ -348,8 +359,18 @@ impl Bridge {
             return;
         };
         let (local, generation) = (local.clone(), *generation);
+        let thinq2 = self
+            .links
+            .get(device)
+            .is_some_and(|link| matches!(link.material, Material::ThinQ2 { .. }));
         match result {
             Ok(()) => self.connect(device, local, generation),
+            // LG would refuse it: stopped until enabled again, as when it does.
+            Err(_) if thinq2 => self.end(
+                device,
+                Err("pairing material invalid or not valid now".into()),
+                Cause::Permanent,
+            ),
             Err(api::Error::Http(_)) => {
                 self.end(device, Err("ThinQ1 setup rejected".into()), Cause::Ended)
             }

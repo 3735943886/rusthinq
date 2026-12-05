@@ -112,8 +112,6 @@ export interface BrokerSettings {
 }
 
 export interface ClockSample {
-  /** Wall clock, ms. */
+  /** Wall clock, ms since the Unix epoch; the module derives the appliance's calendar. */
   mid: number;
-  /** UTC [year % 100, month0, day, hour, minute, second, weekday from Sunday]. */
-  calendar: [number, number, number, number, number, number, number];
 }

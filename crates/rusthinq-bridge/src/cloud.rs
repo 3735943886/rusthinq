@@ -5,7 +5,7 @@ use reqwest::{
     Client as Http,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
-pub use rusthinq_cloud::api::{Error, Gateway, LIMIT, PreparedPairing, Token};
+pub use rusthinq_cloud::api::{Error, Gateway, LIMIT, PreparedPairing, TIMEOUT, Token};
 use rusthinq_cloud::{
     api::{self as core, IOT_BASE_URL, Method, Request, Response, refusal_body, result_code},
     effects::{Answer, Effect, Level, Step, Task},
@@ -85,7 +85,6 @@ impl Host {
             .dns_resolver(crate::resolver::dns_resolver())
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(10))
             .pool_max_idle_per_host(2)
             .build()
@@ -183,14 +182,6 @@ impl Host {
             body,
             timeout,
         } = request;
-        // Check the actual destination at the send boundary as well as enforcing
-        // HTTPS on the client, including for authenticated and OAuth requests.
-        if url.scheme() != "https" {
-            return Err(Error::InvalidInput);
-        }
-        if body.as_ref().is_some_and(|body| body.len() > LIMIT) {
-            return Err(Error::InvalidInput);
-        }
         let mut map = HeaderMap::new();
         for (name, value) in headers.iter() {
             let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| Error::InvalidInput)?;
@@ -238,12 +229,10 @@ impl Host {
                 body: bytes,
             })
         };
-        match timeout {
-            Some(limit) => tokio::time::timeout(limit, exchange)
-                .await
-                .map_err(|_| Error::Network)?,
-            None => exchange.await,
-        }
+        // The core always gives one; its limits are the core's (`Io::send`).
+        tokio::time::timeout(timeout.unwrap_or(TIMEOUT), exchange)
+            .await
+            .map_err(|_| Error::Network)?
     }
 }
 
@@ -251,28 +240,6 @@ impl Host {
 pub struct Client {
     host: Host,
     core: core::Client,
-}
-/// An appliance to register, as callers name it.
-#[derive(Clone, Copy)]
-pub struct NewDevice<'a> {
-    pub id: &'a str,
-    pub alias: &'a str,
-    pub model: &'a str,
-    pub device_type: &'a str,
-    pub platform: &'a str,
-    pub ciphertext: Option<&'a str>,
-}
-impl From<NewDevice<'_>> for core::NewDevice {
-    fn from(device: NewDevice<'_>) -> Self {
-        Self {
-            id: device.id.into(),
-            alias: device.alias.into(),
-            model: device.model.into(),
-            device_type: device.device_type.into(),
-            platform: device.platform.into(),
-            ciphertext: device.ciphertext.map(Into::into),
-        }
-    }
 }
 impl Client {
     pub fn new(country: &str) -> Result<Self, Error> {
@@ -290,58 +257,6 @@ impl Client {
     /// A new LG client ID: 64 random hex digits.
     pub fn client_id() -> Result<String, Error> {
         Ok(format!("{}{}", nonce()?, nonce()?))
-    }
-    /// Test seam: an LG-compatible service at `gateway`, trusted by `root_pem`, with
-    /// `names` resolved to `address`. Headers, OAuth and request flows are unchanged.
-    #[cfg(feature = "test-support")]
-    pub fn with_test_service(
-        country: &str,
-        gateway: &str,
-        root_pem: &str,
-        names: &[&str],
-        address: std::net::SocketAddr,
-    ) -> Result<Self, Error> {
-        let mut client = Self::new(country)?;
-        client.host = client.host.with_test_service(root_pem, names, address)?;
-        client.core = client.core.with_gateway(gateway)?;
-        Ok(client)
-    }
-    /// Runs a flow that may change the account; its new state is kept either way, as the core
-    /// decides what of it changed.
-    async fn mutate<T>(
-        &mut self,
-        task: Task<(core::Client, Result<T, Error>)>,
-    ) -> Result<T, Error> {
-        let (core, result) = self.host.run(task).await?;
-        self.core = core;
-        result
-    }
-    pub async fn sign_in_url(&mut self) -> Result<String, Error> {
-        self.mutate(self.core.sign_in_url()).await
-    }
-    pub async fn exchange_code(&mut self, code: &str, now_ms: u64) -> Result<Token, Error> {
-        self.mutate(self.core.exchange_code(code.into(), now_ms))
-            .await
-    }
-    /// Stage a new account and publish it atomically only after all required calls succeed.
-    pub async fn authenticate(&mut self, refresh: &str) -> Result<(), Error> {
-        self.mutate(self.core.authenticate(refresh.into())).await
-    }
-    /// Exchange the code from LG's callback and sign in with the token. `now_ms` is the wall
-    /// clock the token's lifetime starts at.
-    pub async fn complete_sign_in(
-        &mut self,
-        code: String,
-        now_ms: u64,
-    ) -> Result<Token, rusthinq_cloud::account::Error> {
-        let task = rusthinq_cloud::account::complete(self.core.clone(), code, now_ms);
-        let (core, result) = self
-            .host
-            .run(task)
-            .await
-            .map_err(rusthinq_cloud::account::Error::Remote)?;
-        self.core = core;
-        result
     }
     pub fn country(&self) -> &str {
         self.core.country()
@@ -363,12 +278,6 @@ impl Client {
     pub async fn list_devices(&self) -> Result<Vec<Value>, Error> {
         self.host.run(self.core.list_devices()).await?
     }
-    /// Success requires a confirmed remote acknowledgement; never best-effort.
-    pub async fn remove_device(&self, device: &str) -> Result<(), Error> {
-        self.host
-            .run(self.core.remove_device(device.into()))
-            .await?
-    }
     /// Fresh account observer identity; no certificate/client ID is persisted or shared with devices.
     pub async fn notification_subscription(
         &self,
@@ -388,12 +297,72 @@ impl Client {
             .run(self.core.notification_subscription(private_key, csr, route))
             .await?
     }
-    pub async fn certificate_otp(&self) -> Result<(String, String), Error> {
+    #[cfg(test)]
+    pub(crate) async fn run<T>(&self, task: Task<T>) -> Result<T, Error> {
+        self.host.run(task).await
+    }
+}
+
+/// An appliance to register, as the tests name it.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct NewDevice<'a> {
+    pub id: &'a str,
+    pub alias: &'a str,
+    pub model: &'a str,
+    pub device_type: &'a str,
+    pub platform: &'a str,
+    pub ciphertext: Option<&'a str>,
+}
+#[cfg(test)]
+impl From<NewDevice<'_>> for core::NewDevice {
+    fn from(device: NewDevice<'_>) -> Self {
+        Self {
+            id: device.id.into(),
+            alias: device.alias.into(),
+            model: device.model.into(),
+            device_type: device.device_type.into(),
+            platform: device.platform.into(),
+            ciphertext: device.ciphertext.map(Into::into),
+        }
+    }
+}
+/// The flows as the tests call them, run on this host.
+#[cfg(test)]
+impl Client {
+    /// Runs a flow that may change the account; its new state is kept either way, as the core
+    /// decides what of it changed.
+    async fn mutate<T>(
+        &mut self,
+        task: Task<(core::Client, Result<T, Error>)>,
+    ) -> Result<T, Error> {
+        let (core, result) = self.host.run(task).await?;
+        self.core = core;
+        result
+    }
+    async fn sign_in_url(&mut self) -> Result<String, Error> {
+        self.mutate(self.core.sign_in_url()).await
+    }
+    async fn exchange_code(&mut self, code: &str, now_ms: u64) -> Result<Token, Error> {
+        self.mutate(self.core.exchange_code(code.into(), now_ms))
+            .await
+    }
+    /// Stage a new account and publish it atomically only after all required calls succeed.
+    async fn authenticate(&mut self, refresh: &str) -> Result<(), Error> {
+        self.mutate(self.core.authenticate(refresh.into())).await
+    }
+    /// Success requires a confirmed remote acknowledgement; never best-effort.
+    async fn remove_device(&self, device: &str) -> Result<(), Error> {
+        self.host
+            .run(self.core.remove_device(device.into()))
+            .await?
+    }
+    async fn certificate_otp(&self) -> Result<(String, String), Error> {
         self.host.run(self.core.certificate_otp()).await?
     }
     /// Read what pairing needs. This changes nothing on the appliance or the account, so a failure
     /// here leaves nothing to reconcile.
-    pub async fn prepare_pairing(&self, device: NewDevice<'_>) -> Result<PreparedPairing, Error> {
+    async fn prepare_pairing(&self, device: NewDevice<'_>) -> Result<PreparedPairing, Error> {
         let route = endpoint(IOT_BASE_URL)?;
         self.host
             .run(self.core.prepare_pairing(device.into(), route))
@@ -401,7 +370,7 @@ impl Client {
     }
     /// Pair and register without deleting an existing appliance or changing its alias. From the
     /// first request on, the outcome can be unknown: the caller records its intent before this.
-    pub async fn finish_pairing(
+    async fn finish_pairing(
         &self,
         device: NewDevice<'_>,
         prepared: PreparedPairing,
@@ -410,12 +379,8 @@ impl Client {
             .run(self.core.finish_pairing(device.into(), prepared))
             .await?
     }
-    pub async fn add_device(&self, device: NewDevice<'_>) -> Result<Value, Error> {
+    async fn add_device(&self, device: NewDevice<'_>) -> Result<Value, Error> {
         self.host.run(self.core.add_device(device.into())).await?
-    }
-    #[cfg(test)]
-    pub(crate) async fn run<T>(&self, task: Task<T>) -> Result<T, Error> {
-        self.host.run(task).await
     }
 }
 

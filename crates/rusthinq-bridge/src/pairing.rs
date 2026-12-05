@@ -16,20 +16,14 @@ use rusthinq_cloud::effects::{Key, KeyKind};
 pub use rusthinq_cloud::pairing::{Check, Material, service, topic};
 
 fn certificates(value: &str) -> Result<Vec<X509>, Error> {
-    if value.len() > 65536 {
-        return Err(Error::InvalidResponse);
-    }
     let certificates =
         X509::stack_from_pem(value.as_bytes()).map_err(|_| Error::InvalidResponse)?;
-    if certificates.is_empty() || certificates.len() > 16 {
+    if certificates.is_empty() {
         return Err(Error::InvalidResponse);
     }
     Ok(certificates)
 }
 fn identity(key: &str, leaf: &str, ca: &str, current: bool) -> Result<(), Error> {
-    if key.len() > 8192 {
-        return Err(Error::InvalidResponse);
-    }
     let key = PKey::private_key_from_pem(key.as_bytes()).map_err(|_| Error::InvalidResponse)?;
     let chain = certificates(leaf)?;
     certificates(ca)?;
@@ -59,8 +53,10 @@ fn identity(key: &str, leaf: &str, ca: &str, current: bool) -> Result<(), Error>
     }
     Ok(())
 }
-/// The checks the core leaves to X.509 and key parsing.
+/// The checks the core leaves to X.509 and key parsing, after its own limits (here too:
+/// stored material is checked without the core's flows).
 pub(crate) fn verify(check: &Check) -> Result<(), Error> {
+    check.limits()?;
     match check {
         Check::Certificates(pem) => certificates(pem).map(|_| ()),
         Check::Material(Material::ThinQ1 { .. }, _) => Ok(()),
@@ -92,10 +88,8 @@ impl Validate for Material {
         verify(&Check::Material(self.clone(), false))
     }
 }
+/// The core checked the key's size and checks the ciphertext's (the modulus).
 pub(crate) fn encrypt(key: &str, plain: &[u8]) -> Result<Vec<u8>, Error> {
-    if key.len() > 8192 {
-        return Err(Error::InvalidInput);
-    }
     let public = if key.contains("BEGIN") {
         PKey::public_key_from_pem(key.as_bytes())
     } else {
@@ -106,9 +100,6 @@ pub(crate) fn encrypt(key: &str, plain: &[u8]) -> Result<Vec<u8>, Error> {
     }
     .map_err(|_| Error::InvalidInput)?;
     let rsa = public.rsa().map_err(|_| Error::InvalidInput)?;
-    if !matches!(rsa.size(), 256 | 384 | 512) {
-        return Err(Error::InvalidInput);
-    }
     let mut ciphertext = vec![0; rsa.size() as usize];
     let n = rsa
         .public_encrypt(plain, &mut ciphertext, Padding::PKCS1)

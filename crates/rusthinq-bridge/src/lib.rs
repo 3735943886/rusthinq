@@ -14,6 +14,4 @@ pub mod host;
 
 pub mod transport;
 
-pub mod rti;
-
 pub mod notifications;

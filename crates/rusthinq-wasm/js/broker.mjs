@@ -14,14 +14,7 @@
 
 /** The time sample the core uses for completeProvisioning and resp_timesync (UTC). */
 export function systemClock() {
-  const now = new Date();
-  return {
-    mid: now.getTime(),
-    calendar: [
-      now.getUTCFullYear() % 100, now.getUTCMonth(), now.getUTCDate(),
-      now.getUTCHours(), now.getUTCMinutes(), now.getUTCSeconds(), now.getUTCDay(),
-    ],
-  };
+  return { mid: Date.now() };
 }
 
 export class ApplianceBroker {
@@ -38,7 +31,7 @@ export class ApplianceBroker {
   /**
    * @param {import('./rusthinq-wasm.mjs').RusthinqWasm} engine
    * @param {{ onEvent?: (event: object) => void, onDiagnostic?: (text: string) => void, onEnd?: (conn: number) => void,
-   *           clock?: () => { mid: number, calendar: number[] }, writeTimeoutMs?: number }} options
+   *           clock?: () => { mid: number }, writeTimeoutMs?: number }} options
    */
   constructor(engine, { onEvent = () => {}, onDiagnostic = () => {}, onEnd = () => {}, clock = systemClock, writeTimeoutMs = 10_000 } = {}) {
     this.#engine = engine;

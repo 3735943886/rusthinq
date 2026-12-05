@@ -13,7 +13,14 @@
 //!   local handshake ends.
 use rusthinq_protocol::client_hello::hostname;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
+
+/// The most firmware hosts a host keeps evidence of.
+pub const CAPACITY: usize = 256;
+/// The most relays open at once; more are refused.
+pub const RELAYS: usize = 64;
+/// How long a relay may take to reach LG's server, and a connection to say its name.
+pub const CONNECT: Duration = Duration::from_secs(10);
 
 const INITIAL_TTL: u64 = 60_000;
 const RENEWED_TTL: u64 = 600_000;

@@ -87,6 +87,8 @@ struct State {
     states: BTreeMap<String, (SessionKey, u64, bool)>,
     loaded: BTreeMap<String, (SessionKey, Revision)>,
     models: BTreeMap<String, (SessionKey, String, bool)>,
+    /// The device type each appliance reported (ThinQ1 metadata).
+    reported: BTreeMap<String, String>,
     /// The connection of each delivery in flight.
     deliveries: HashMap<Token, u32>,
     /// The host's request ids by token.
@@ -232,10 +234,13 @@ impl Host for Access<'_> {
                     .loaded
                     .insert(device.into(), (session, revision.clone()));
             }
-            Change::Durable(_)
-            | Change::Metadata(_)
-            | Change::Retired(_)
-            | Change::RetirementFinished => {}
+            Change::Metadata(metadata) => {
+                self.state.reported = metadata
+                    .iter()
+                    .map(|(id, reported)| (id.clone(), reported.device_type.clone()))
+                    .collect()
+            }
+            Change::Durable(_) | Change::Retired(_) | Change::RetirementFinished => {}
         }
     }
     fn start(&mut self, job: Job) -> Result<(), Refused> {
@@ -531,34 +536,25 @@ impl Open {
             .iter()
             .map(|device| {
                 let id = &device.entry.id;
-                let session = device.session.map(|session| session.generation);
-                let meta = metadata
-                    .get(id)
-                    .filter(|meta| meta.incarnation == device.entry.incarnation);
-                let chosen = self
-                    .host
-                    .models
-                    .get(id)
-                    .filter(|(key, _, _)| Some(key.generation) == session);
-                let nonempty = |text: &String| (!text.is_empty()).then(|| text.clone());
-                let appliance = link::Appliance {
+                let appliance = link::Appliance::from_known(link::Known {
                     incarnation: device.entry.incarnation,
                     online: device.online,
                     removing: device.removal.is_some(),
-                    session,
-                    model: chosen
-                        .map(|(_, model, _)| model.clone())
-                        .or_else(|| meta.and_then(|meta| nonempty(&meta.model_name))),
-                    device_type: meta.and_then(|meta| nonempty(&meta.device_type)),
-                    thinq2: chosen
-                        .map(|(_, _, thinq2)| *thinq2)
-                        .or(meta.map(|meta| meta.thinq2)),
-                    driver: self
+                    session: device.session.map(|session| session.generation),
+                    chosen: self
                         .host
-                        .states
+                        .models
                         .get(id)
-                        .is_some_and(|(key, _, _)| Some(key.generation) == session),
-                };
+                        .map(|(key, model, thinq2)| (key.generation, model.as_str(), *thinq2)),
+                    driver: self.host.states.get(id).map(|(key, _, _)| key.generation),
+                    stored: metadata.get(id).map(|stored| link::Stored {
+                        incarnation: stored.incarnation,
+                        model_name: &stored.model_name,
+                        device_type: &stored.device_type,
+                        thinq2: stored.thinq2,
+                    }),
+                    reported_type: self.host.reported.get(id).map(String::as_str),
+                });
                 (id.clone(), appliance)
             })
             .collect()
@@ -762,6 +758,11 @@ pub(crate) fn dispatch(
         "lg_socket" => with_lg(runtime, broker, request, Lg::socket),
         "lg_firmware_route" => with_lg_now(runtime, |lg| lg.firmware_route(request)),
         "lg_firmware_handshake" => with_lg_now(runtime, |lg| lg.firmware_handshake(request)),
+        // The daemon's relay limits, for `js/firmware.mjs`'s front door.
+        "lg_firmware_limits" => Ok(json!({
+            "relays": rusthinq_cloud::firmware::RELAYS,
+            "timeout_ms": rusthinq_cloud::firmware::CONNECT.as_millis() as u64,
+        })),
         "lg_status" => match runtime {
             Slot::Open(open) => open
                 .host

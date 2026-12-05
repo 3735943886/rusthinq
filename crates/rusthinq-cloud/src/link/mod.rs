@@ -60,6 +60,64 @@ pub struct Appliance {
     /// A driver runs for the current session (it acks LG's commands itself).
     pub driver: bool,
 }
+/// What a host's runtime holds of an appliance. [`Appliance::from_known`] makes the bridge's
+/// facts of it, so every host decides them alike.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Known<'a> {
+    pub incarnation: u64,
+    pub online: bool,
+    pub removing: bool,
+    /// The generation of its current session.
+    pub session: Option<u64>,
+    /// The session generation, model and protocol its driver was chosen by.
+    pub chosen: Option<(u64, &'a str, bool)>,
+    /// The session generation its driver runs for.
+    pub driver: Option<u64>,
+    /// Its stored metadata.
+    pub stored: Option<Stored<'a>>,
+    /// The device type it reported itself (ThinQ1 metadata).
+    pub reported_type: Option<&'a str>,
+}
+/// An appliance's stored metadata, for [`Known`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stored<'a> {
+    pub incarnation: u64,
+    pub model_name: &'a str,
+    pub device_type: &'a str,
+    pub thinq2: bool,
+}
+impl Appliance {
+    /// The facts: a driver's choice counts for the current session only, stored metadata for
+    /// the current incarnation only, and empty text as unknown. The model is the driver's
+    /// choice, else the stored one; the device type the reported one, else the stored one.
+    pub fn from_known(known: Known<'_>) -> Self {
+        let text = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+        let current = |generation: u64| known.session == Some(generation);
+        let chosen = known
+            .chosen
+            .filter(|(generation, _, _)| current(*generation));
+        let stored = known
+            .stored
+            .filter(|stored| stored.incarnation == known.incarnation);
+        Self {
+            incarnation: known.incarnation,
+            online: known.online,
+            removing: known.removing,
+            session: known.session,
+            model: chosen
+                .and_then(|(_, model, _)| text(model))
+                .or_else(|| stored.and_then(|stored| text(stored.model_name))),
+            device_type: known
+                .reported_type
+                .and_then(text)
+                .or_else(|| stored.and_then(|stored| text(stored.device_type))),
+            thinq2: chosen
+                .map(|(_, _, thinq2)| thinq2)
+                .or(stored.map(|stored| stored.thinq2)),
+            driver: known.driver.is_some_and(current),
+        }
+    }
+}
 /// The host's clock: monotonic, and the wall clock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Now {
@@ -77,8 +135,9 @@ pub enum Delivery {
 pub enum Socket {
     Connected,
     Data(Vec<u8>),
-    /// The connection ended. `rejected` when LG refused the TLS handshake: the bridge then
-    /// stops until it is enabled again, as the daemon's.
+    /// The connection ended. `rejected` when LG refused the TLS handshake (TCP connected, TLS
+    /// did not): the bridge then stops until it is enabled again. Nothing else is: the bridge
+    /// checks the material is valid now before each connection itself.
     Closed {
         error: Option<String>,
         rejected: bool,
@@ -222,15 +281,16 @@ impl Failure {
         Self::new(kind, error.to_string())
     }
 }
-/// A pairing for [`Command::Pair`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A pairing for [`Command::Pair`]. What is left out is what the bridge knows of the
+/// appliance when the pairing starts ([`Appliance`]); the alias defaults to the model.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pair {
     pub device: String,
     pub incarnation: u64,
-    pub alias: String,
-    pub device_type: String,
-    pub model: String,
-    pub thinq2: bool,
+    pub alias: Option<String>,
+    pub device_type: Option<String>,
+    pub model: Option<String>,
+    pub thinq2: Option<bool>,
 }
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -264,6 +324,9 @@ pub enum Command {
         device: String,
         incarnation: u64,
     },
+    /// The account's appliances as LG lists them now: `{devices}`, and
+    /// [`Output::Inventory`]. An operation like the others, one at a time.
+    Inventory,
 }
 /// A device's bridge, as the daemon reports it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -303,6 +366,8 @@ pub enum Query {
     Registered(Registration),
     /// Start the device's bridge afresh.
     Reset(String),
+    /// The account's appliances as LG listed them: [`Output::Inventory`].
+    Inventory(Vec<Value>),
 }
 #[derive(Debug)]
 pub enum Reply {
@@ -378,7 +443,7 @@ pub struct Bridge {
     captured: BTreeMap<String, Registration>,
     storing: Option<(u64, pairings::Commit)>,
     /// What each client operation in flight is, and on which device: for its log and status.
-    targets: BTreeMap<u64, (String, &'static str)>,
+    targets: BTreeMap<u64, (Option<String>, &'static str)>,
     /// Failed operations on devices without a bridge, until one has its own status.
     errors: BTreeMap<String, String>,
     reconcile_at: Duration,
@@ -634,6 +699,7 @@ impl Bridge {
                 incarnation,
                 registration: None,
             }),
+            Command::Inventory => Ok(OpCommand::Inventory),
         };
         let operation = match operation {
             Ok(operation) => operation,
@@ -647,12 +713,16 @@ impl Bridge {
             Err(Err(error)) => return self.account_refused(request, error),
         };
         let target = match &operation {
-            OpCommand::Pair(pair) => Some((pair.device.clone(), "pair")),
-            OpCommand::Adopt { device, .. } => Some((device.clone(), "adopt")),
+            OpCommand::Pair(pair) => Some((Some(pair.device.clone()), "pair")),
+            OpCommand::Adopt { device, .. } => Some((Some(device.clone()), "adopt")),
             OpCommand::Enable {
                 device, enabled, ..
-            } => Some((device.clone(), if *enabled { "enable" } else { "disable" })),
-            OpCommand::Unpair { device, .. } => Some((device.clone(), "unpair")),
+            } => Some((
+                Some(device.clone()),
+                if *enabled { "enable" } else { "disable" },
+            )),
+            OpCommand::Unpair { device, .. } => Some((Some(device.clone()), "unpair")),
+            OpCommand::Inventory => Some((None, "inventory")),
             OpCommand::Reconcile => None,
         };
         if let Some(target) = target {
@@ -986,6 +1056,10 @@ impl Bridge {
                     link.reconnect = Reconnect::default();
                 }
                 self.evaluate(&device);
+                Reply::Done
+            }
+            Query::Inventory(devices) => {
+                self.out.push(Output::Inventory(devices));
                 Reply::Done
             }
         })

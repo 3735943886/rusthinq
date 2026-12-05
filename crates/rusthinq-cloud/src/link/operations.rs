@@ -31,6 +31,7 @@ pub(super) enum OpCommand {
         incarnation: u64,
         registration: Option<Registration>,
     },
+    Inventory,
     Reconcile,
 }
 
@@ -93,11 +94,49 @@ pub(super) async fn inline<T: Send + 'static>(io: &Io, task: Task<T>) -> Result<
         .ok_or_else(|| Failure::new("remote", "flow stalled"))
 }
 
+/// A [`Pair`] with nothing left out.
+pub(super) struct Pairing {
+    device: String,
+    incarnation: u64,
+    alias: String,
+    device_type: String,
+    model: String,
+    thinq2: bool,
+}
+/// Fill what `pair` leaves out from what is known of the appliance.
+pub(super) fn resolve(pair: Pair, known: Appliance) -> Result<Pairing, Failure> {
+    let unknown = |name: &str| Failure::new("invalid_input", format!("`{name}` is not known yet"));
+    let model = pair
+        .model
+        .or(known.model)
+        .filter(|model| !model.is_empty())
+        .ok_or_else(|| unknown("model"))?;
+    Ok(Pairing {
+        alias: pair
+            .alias
+            .filter(|alias| !alias.is_empty())
+            .unwrap_or_else(|| model.clone()),
+        device_type: pair
+            .device_type
+            .filter(|device_type| !device_type.is_empty())
+            .or(known.device_type)
+            .ok_or_else(|| unknown("device_type"))?,
+        thinq2: pair
+            .thinq2
+            .or(known.thinq2)
+            .ok_or_else(|| unknown("thinq2"))?,
+        model,
+        device: pair.device,
+        incarnation: pair.incarnation,
+    })
+}
 /// The daemon's `Operation::Pair`.
 pub(super) async fn pair(io: Io, client: Client, pair: Pair) -> Result<Value, Failure> {
-    if !current(&appliance(&io, &pair.device).await, pair.incarnation) {
+    let known = appliance(&io, &pair.device).await;
+    if !current(&known, pair.incarnation) {
         return Err(Failure::stale());
     }
+    let pair = resolve(pair, known.unwrap_or_default())?;
     for value in [&pair.device, &pair.model, &pair.alias, &pair.device_type] {
         if !text(value) {
             return Err(Failure::new("invalid_input", "invalid pairing input"));
@@ -288,9 +327,7 @@ pub(super) async fn reconcile(
         .account_identity()
         .ok_or_else(Failure::stale)?
         .to_owned();
-    let inventory = inline(&io, client.list_devices())
-        .await?
-        .map_err(|_| Failure::new("remote", "account inventory unavailable"))?;
+    let inventory = listed(&io, &client).await?;
     let mut unconfirmed = Vec::new();
     let mut removed = Vec::new();
     for record in snapshot(&io).await?.records() {
@@ -313,7 +350,19 @@ pub(super) async fn reconcile(
         commit(&io, |pairings| pairings.remove_confirmed(&attempt, true)).await?;
         removed.push(owner.device.clone());
     }
-    Ok(json!({ "inventory": inventory, "absent": unconfirmed, "removed": removed }))
+    Ok(json!({ "absent": unconfirmed, "removed": removed }))
+}
+/// The account's appliances, published as [`Output::Inventory`].
+async fn listed(io: &Io, client: &Client) -> Result<Vec<Value>, Failure> {
+    let devices = inline(io, client.list_devices())
+        .await?
+        .map_err(|error| Failure::remote(&error))?;
+    query(io, Query::Inventory(devices.clone())).await;
+    Ok(devices)
+}
+/// [`Command::Inventory`].
+pub(super) async fn inventory(io: Io, client: Client) -> Result<Value, Failure> {
+    Ok(json!({ "devices": listed(&io, &client).await? }))
 }
 
 impl Bridge {
@@ -398,6 +447,7 @@ impl Bridge {
                 incarnation,
                 registration,
             } => Task::new(move |io| unpair(io, client, device, incarnation, registration)),
+            OpCommand::Inventory => Task::new(move |io| inventory(io, client)),
             OpCommand::Reconcile => {
                 let absent = self.absent.clone();
                 Task::new(move |io| reconcile(io, client, absent))
@@ -422,9 +472,6 @@ impl Bridge {
             Requester::Reconcile => {
                 let recheck = match &result {
                     Ok(value) => {
-                        if let Some(inventory) = value["inventory"].as_array() {
-                            self.out.push(Output::Inventory(inventory.clone()));
-                        }
                         for device in value["removed"].as_array().into_iter().flatten() {
                             if let Some(device) = device.as_str() {
                                 self.log(
@@ -459,10 +506,7 @@ impl Bridge {
             Requester::Reconcile => return,
         };
         if let Requester::Client(request) = requester {
-            let (device, operation) = self
-                .targets
-                .remove(&request)
-                .map_or((None, ""), |(device, operation)| (Some(device), operation));
+            let (device, operation) = self.targets.remove(&request).unwrap_or((None, ""));
             match &result {
                 Ok(_) => self.log(
                     Level::Info,
@@ -508,4 +552,68 @@ pub(super) fn pair_flow(
     pair_: Pair,
 ) -> impl std::future::Future<Output = Result<Value, Failure>> + Send {
     pair(io, client, pair_)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pairing_takes_what_is_left_out_from_the_appliance() {
+        let known = Appliance {
+            model: Some("IV12SNNWW".into()),
+            device_type: Some("501".into()),
+            thinq2: Some(true),
+            ..Appliance::default()
+        };
+        let pair = |pair: Pair| resolve(pair, known.clone());
+        let filled = pair(Pair::default())
+            .ok()
+            .map(|p| (p.alias, p.model, p.device_type, p.thinq2));
+        assert_eq!(
+            filled,
+            Some(("IV12SNNWW".into(), "IV12SNNWW".into(), "501".into(), true))
+        );
+        // Empty text is left out; what is given wins.
+        let given = pair(Pair {
+            alias: Some(String::new()),
+            device_type: Some(String::new()),
+            ..Pair::default()
+        })
+        .ok()
+        .map(|p| (p.alias, p.device_type));
+        assert_eq!(given, Some(("IV12SNNWW".into(), "501".into())));
+        let given = pair(Pair {
+            alias: Some("Washer".into()),
+            device_type: Some("222".into()),
+            thinq2: Some(false),
+            ..Pair::default()
+        })
+        .ok()
+        .map(|p| (p.alias, p.device_type, p.thinq2));
+        assert_eq!(given, Some(("Washer".into(), "222".into(), false)));
+        for (missing, known) in [
+            ("model", Appliance::default()),
+            (
+                "device_type",
+                Appliance {
+                    model: Some("M".into()),
+                    thinq2: Some(true),
+                    ..Appliance::default()
+                },
+            ),
+            (
+                "thinq2",
+                Appliance {
+                    model: Some("M".into()),
+                    device_type: Some("1".into()),
+                    ..Appliance::default()
+                },
+            ),
+        ] {
+            let failure = resolve(Pair::default(), known).err();
+            assert_eq!(failure.as_ref().map(|f| f.kind), Some("invalid_input"));
+            assert!(failure.is_some_and(|f| f.message.contains(missing)));
+        }
+    }
 }

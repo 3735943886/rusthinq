@@ -23,7 +23,11 @@ test('a paired appliance is bridged to LG both ways and unpaired through the acc
   engine.sources({ drivers: {}, modules: {} });
   const replies = [...signIn(), ok({ devices: [{ deviceId: 'd' }] })];
   const sent = [];
-  const saved = { pairings: pairings(mqttPort), credentials: { country: 'KR', refresh: 'refresh' }, writes: 0 };
+  // Real keys: the bridge connects only with material valid now.
+  const authority = await Authority.generate(engine, 'ca.example');
+  const { cert, key } = authority.server('mqtt.example');
+  const keys = { ca_certificate: authority.certificatePem, private_key: key, certificate: cert };
+  const saved = { pairings: pairings(mqttPort, {}, keys), credentials: { country: 'KR', refresh: 'refresh' }, writes: 0 };
   const events = [];
   let state = null;
   const host = await RuntimeHost.open(engine, {
@@ -107,7 +111,6 @@ test('effects are answered with Node crypto', async () => {
   assert.deepEqual(await answer({ encrypt: { key: 'garbage', plain: '' } }), { error: { kind: 'invalid_input' } });
   assert.deepEqual(await answer({ verify: { certificates: 'nothing' } }), { error: { kind: 'invalid_response' } });
   assert.deepEqual(await answer({ verify: { material: { platform: 'thinq1' }, current: true } }), {});
-  assert.deepEqual(await answer({ send: { method: 'GET', url: 'http://plain.example/', headers: [] } }), { error: { kind: 'invalid_input' } });
   assert.equal((await answer({ random: 8 })).random.length, 12);
 });
 

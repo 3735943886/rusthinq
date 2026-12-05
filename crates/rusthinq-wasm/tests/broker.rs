@@ -19,7 +19,7 @@ fn poll(engine: &mut Engine, conn: &Value, now_ms: u64) -> Value {
     call(
         engine,
         json!({ "op": "conn_poll", "conn": conn, "now_ms": now_ms,
-                "clock": { "mid": 123456, "calendar": [26, 9, 1, 5, 6, 7, 4] } }),
+                "clock": { "mid": 1790831167000u64 } }),
     )
 }
 fn connect(client: &str) -> Vec<u8> {

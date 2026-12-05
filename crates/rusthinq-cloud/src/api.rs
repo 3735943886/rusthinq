@@ -40,6 +40,8 @@ const APP_HEADERS: &[(&str, &str)] = &[
 ];
 /// The largest request or response body.
 pub const LIMIT: usize = 1_048_576;
+/// The longest an LG request may take; a request may ask for less.
+pub const TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -106,7 +108,8 @@ pub struct Request {
     pub url: Url,
     pub headers: Headers,
     pub body: Option<String>,
-    /// A deadline shorter than the host's own, for this request.
+    /// A deadline shorter than [`TIMEOUT`], for this request. The effect a host gets always
+    /// has one.
     pub timeout: Option<Duration>,
 }
 /// A response as read. A failed status wins over a failure reading its body: the host answers

@@ -436,13 +436,13 @@ async fn pairing_failure_before_any_change_leaves_nothing_owned() {
     .await
     .unwrap();
     let pair = || {
-        rusthinq_app::cloud_devices::Operation::Pair(rusthinq_app::cloud_devices::Pair {
+        rusthinq_app::cloud_devices::Operation::Pair(rusthinq_cloud::link::Pair {
             device: "d".into(),
             incarnation: 1,
-            alias: "Model".into(),
-            device_type: "401".into(),
-            model: "Model".into(),
-            thinq2: false,
+            alias: Some("Model".into()),
+            device_type: Some("401".into()),
+            model: Some("Model".into()),
+            thinq2: Some(false),
         })
     };
 
@@ -586,13 +586,13 @@ async fn device_deleted_from_the_account_is_unpaired_and_pairing_registers_it_ag
     updates.borrow_and_update();
     handle
         .operate(rusthinq_app::cloud_devices::Operation::Pair(
-            rusthinq_app::cloud_devices::Pair {
+            rusthinq_cloud::link::Pair {
                 device: "d".into(),
                 incarnation: 1,
-                alias: "Model".into(),
-                device_type: "401".into(),
-                model: "Model".into(),
-                thinq2: false,
+                alias: Some("Model".into()),
+                device_type: Some("401".into()),
+                model: Some("Model".into()),
+                thinq2: Some(false),
             },
         ))
         .await

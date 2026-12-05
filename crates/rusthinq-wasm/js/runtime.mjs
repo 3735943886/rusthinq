@@ -149,6 +149,11 @@ export class RuntimeHost {
     return this.#call('lg_firmware_route', { hello_b64: base64(hello) });
   }
 
+  /** The relay limits the daemon keeps too: `{relays, timeout_ms}`. */
+  firmwareLimits() {
+    return this.#call('lg_firmware_limits', {});
+  }
+
   /** A local handshake for `name` ended; a failure lets the appliance's retry through. */
   firmwareHandshake(name, ok) {
     return this.#call('lg_firmware_handshake', { name, ok });
