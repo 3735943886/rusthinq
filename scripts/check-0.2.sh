@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# The sans-IO cores take no I/O runtime, network or TLS stack and write no logs of their own:
+# a host carries out what they return, logs included. The wasm builds below catch most of
+# this, but not a dependency that compiles everywhere (tokio without I/O, tracing).
+sans_io_forbidden='tokio|tokio-openssl|mio|socket2|hyper|reqwest|rumqttc|openssl|openssl-sys|native-tls|rustls|tracing|log|env_logger'
+for sans_io_crate in rusthinq-protocol rusthinq-broker rusthinq-certificates rusthinq-cloud \
+    rusthinq-lifecycle 'rusthinq-runtime --features scripting' 'rusthinq-scripting --no-default-features'; do
+    # shellcheck disable=SC2086
+    if found=$(cargo tree -p $sans_io_crate -e normal --prefix none | awk '{print $1}' | sort -u | grep -xE "$sans_io_forbidden"); then
+        echo "$sans_io_crate depends on: $found" >&2
+        exit 1
+    fi
+done
 cargo fmt --all -- --check
 cargo test --workspace --no-fail-fast -j 2
 cargo clippy --workspace --all-targets -j 2 -- -D warnings
