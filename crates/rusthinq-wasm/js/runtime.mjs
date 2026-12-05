@@ -75,6 +75,7 @@ export class RuntimeHost {
         client_id: crypto.randomBytes(32).toString('hex'),
         pairings_b64: pairings == null ? null : base64(pairings),
         credentials,
+        local_names: options.lg.localNames ?? [],
       }));
     }
     return host;
@@ -138,6 +139,19 @@ export class RuntimeHost {
   /** `{account, devices}`: the LG account and each paired device's bridge. */
   lgStatus() {
     return this.#engine.call('lg_status');
+  }
+
+  /**
+   * Where a TLS connection on the HTTPS port goes, from the bytes read so far:
+   * `{incomplete}`, `{refuse}`, `{relay: host}` or `{local: name}` (`js/firmware.mjs`).
+   */
+  firmwareRoute(hello) {
+    return this.#call('lg_firmware_route', { hello_b64: base64(hello) });
+  }
+
+  /** A local handshake for `name` ended; a failure lets the appliance's retry through. */
+  firmwareHandshake(name, ok) {
+    return this.#call('lg_firmware_handshake', { name, ok });
   }
 
   sessions() {

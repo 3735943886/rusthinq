@@ -1,7 +1,7 @@
 //! L4 LG account, the host of the LG bridge (`rusthinq_cloud::link`) and verified outbound
 //! transports.
 //! Application orchestration and durable registration ownership live in rusthinq-app.
-pub mod firmware;
+pub use rusthinq_cloud::firmware;
 pub mod passthrough;
 pub mod resolver;
 

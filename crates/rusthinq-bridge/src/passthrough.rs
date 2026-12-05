@@ -100,6 +100,10 @@ impl Relay {
     pub fn learn_command(&self, payload: &Value) -> io::Result<()> {
         self.with_hosts(|hosts, now| hosts.learn_command(payload, now))
     }
+    /// An LG command as it goes to the appliance.
+    pub fn learn_payload(&self, payload: &[u8]) -> io::Result<()> {
+        self.with_hosts(|hosts, now| hosts.learn_payload(payload, now))
+    }
     pub fn confirm_local(&self, host: &str) -> io::Result<()> {
         self.with_hosts(|hosts, now| hosts.confirm_local(host, now))
     }
@@ -116,14 +120,14 @@ impl Relay {
 impl Passthrough for Relay {
     /// 0.1: only a name already known as a firmware host is spliced to the real server.
     fn claims(&self, name: &str) -> bool {
-        self.with_hosts(|hosts, now| hosts.route(name, now))
-            .unwrap_or(false)
+        self.with_hosts(|hosts, now| Ok(hosts.front_door(Some(name), now)))
+            .is_ok_and(|route| matches!(route, crate::firmware::Route::Relay(_)))
     }
     fn handshake_succeeded(&self, name: &str) {
-        let _ = self.confirm_local(name);
+        let _ = self.with_hosts(|hosts, now| hosts.handshake(name, true, now));
     }
     fn handshake_failed(&self, name: &str) {
-        match self.suspect(&format!("https://{name}/")) {
+        match self.with_hosts(|hosts, now| hosts.handshake(name, false, now)) {
             Ok(()) => tracing::info!(
                 host = name,
                 "firmware passthrough: local handshake failed, host suspected; retries are relayed"
@@ -186,7 +190,9 @@ fn policy_error(error: Error) -> io::Error {
     io::Error::new(
         match error {
             Error::Capacity => io::ErrorKind::WouldBlock,
-            Error::InvalidHost | Error::PayloadExceeded => io::ErrorKind::InvalidInput,
+            Error::InvalidHost | Error::PayloadExceeded | Error::NotJson => {
+                io::ErrorKind::InvalidInput
+            }
             Error::Clock => io::ErrorKind::Other,
         },
         format!("firmware host policy: {error:?}"),

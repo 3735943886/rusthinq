@@ -337,10 +337,10 @@ impl Host for Access<'_> {
     }
     fn ready(&mut self, id: &SessionId, deploy: &Value) -> Result<(), String> {
         let clock = self.state.clock;
-        if let Some(lg) = self.state.lg.as_mut() {
-            lg.ready(id, deploy, clock);
+        match self.state.lg.as_mut() {
+            Some(lg) => lg.ready(id, deploy, clock),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 fn prepare(
@@ -514,7 +514,7 @@ impl Open {
                 return;
             };
             lg.appliances(facts, clock);
-            let steps = lg.flush(broker, &mut self.host.out);
+            let steps = lg.flush(broker, &mut self.host.out, clock);
             if steps.is_empty() {
                 return;
             }
@@ -760,6 +760,8 @@ pub(crate) fn dispatch(
         "lg_stored" => with_lg(runtime, broker, request, Lg::stored),
         "lg_credentials_stored" => with_lg(runtime, broker, request, Lg::credentials_stored),
         "lg_socket" => with_lg(runtime, broker, request, Lg::socket),
+        "lg_firmware_route" => with_lg_now(runtime, |lg| lg.firmware_route(request)),
+        "lg_firmware_handshake" => with_lg_now(runtime, |lg| lg.firmware_handshake(request)),
         "lg_status" => match runtime {
             Slot::Open(open) => open
                 .host
@@ -801,6 +803,16 @@ fn with(
     };
     run(open, broker, now)?;
     Ok(open.reply(broker))
+}
+/// An op of the open bridge that answers at once and starts nothing.
+fn with_lg_now(
+    runtime: &mut Slot,
+    run: impl FnOnce(&mut Lg) -> Result<Value, Failure>,
+) -> Result<Value, Failure> {
+    let Slot::Open(open) = runtime else {
+        return Err(not_open());
+    };
+    run(open.host.lg.as_mut().ok_or_else(lg_not_open)?)
 }
 fn lg_not_open() -> Failure {
     failure("not_open", "the LG bridge is not open")

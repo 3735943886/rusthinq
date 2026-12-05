@@ -1,4 +1,16 @@
 //! Bounded firmware/SOTA host evidence. The owner supplies monotonic milliseconds.
+//!
+//! Which TLS connections on the HTTPS port a host relays, untouched, to LG's real server:
+//! the names LG's own commands pointed the appliance to, and names whose local handshake
+//! failed (a download that expects LG's real root), so the appliance's retry passes. A host
+//! keeps one [`Hosts`] and calls it at these points, as the daemon does:
+//!
+//! - [`Hosts::confirm_local`] with its own server names, at start;
+//! - [`Hosts::learn_payload`] with each LG command before it goes to the appliance; a
+//!   refusal fails that delivery;
+//! - [`Hosts::protect_local_endpoints`] with an appliance's deploy once it is Ready;
+//! - [`Hosts::front_door`] with each ClientHello's name, and [`Hosts::handshake`] once a
+//!   local handshake ends.
 use rusthinq_protocol::client_hello::hostname;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -22,6 +34,16 @@ pub enum Error {
     Capacity,
     PayloadExceeded,
     Clock,
+    /// An LG command that is not JSON.
+    NotJson,
+}
+/// Where a TLS connection on the HTTPS port goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// Answer it here, for the name it asked (none without SNI).
+    Local(Option<String>),
+    /// Pass its bytes, untouched, to this host's port 443.
+    Relay(String),
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +116,13 @@ impl Hosts {
     /// Host admission is atomic: an exceeded payload or full registry learns nothing.
     pub fn learn_command(&mut self, payload: &Value, now: u64) -> Result<(), Error> {
         self.learn(payload, now, false)
+    }
+
+    /// [`Hosts::learn_command`] of an LG command as delivered: JSON, maybe NUL-terminated.
+    pub fn learn_payload(&mut self, payload: &[u8], now: u64) -> Result<(), Error> {
+        let payload = payload.strip_suffix(&[0]).unwrap_or(payload);
+        let value: Value = serde_json::from_slice(payload).map_err(|_| Error::NotJson)?;
+        self.learn_command(&value, now)
     }
 
     /// Use only after successful local provisioning. Also accepts ssl:// endpoints.
@@ -181,6 +210,29 @@ impl Hosts {
             )?;
         }
         Ok(false)
+    }
+
+    /// The front door's choice for a ClientHello naming `name`: a firmware host is relayed,
+    /// everything else answered here. A name that is no hostname, or a policy error, stays
+    /// local, as the daemon's.
+    pub fn front_door(&mut self, name: Option<&str>, now: u64) -> Route {
+        match name {
+            Some(name) if self.route(name, now).unwrap_or(false) => match normalize(name) {
+                Ok(host) => Route::Relay(host),
+                Err(_) => Route::Local(Some(name.to_owned())),
+            },
+            name => Route::Local(name.map(str::to_owned)),
+        }
+    }
+
+    /// A local handshake for `name` ended. Success proves the name is answered here; a
+    /// failure suspects it, so the appliance's retry is relayed (0.1).
+    pub fn handshake(&mut self, name: &str, succeeded: bool, now: u64) -> Result<(), Error> {
+        if succeeded {
+            self.confirm_local(name, now)
+        } else {
+            self.suspect(&format!("https://{name}/"), now)
+        }
     }
 
     /// Diagnostics does not renew leases. Expired entries are removed.

@@ -60,7 +60,10 @@ const { outputs, error } = engine.invoke({ id: 'dev1', generation, function: '__
   sign-in is used, and a logout cancels what was asked before it. The core is
   `rusthinq_cloud::link` (account, pairings, operations, one cloud session per appliance) inside
   the runtime (`src/lg.rs`); `js/cloud.mjs` answers what it asks of Node (HTTPS, keys,
-  signatures, RSA, X.509 checks) and opens LG's TLS connections. The saved pairings and
+  signatures, RSA, X.509 checks) and opens LG's TLS connections. Firmware downloads LG's
+  commands name go to LG's real server: `frontDoor(host, server).listen(443)` from
+  `js/firmware.mjs` in front of the HTTPS server, with `lg.localNames` (types in
+  `js/firmware.d.mts`); its `connect` must reach LG's real address. The saved pairings and
   credentials hold device keys and the account's token: keep them private. The lower-level
   `cloud_*`, `bridge_*` and `notify_*` ops (`src/cloud.rs`) remain for hosts that want the
   pieces; `tests/cloud.rs` answers their effects the way a host does.

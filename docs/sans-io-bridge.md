@@ -23,7 +23,7 @@ Across the workspace, after #139–#144:
 | Bridge supervision | `rusthinq-app/cloud_devices.rs` (1,100 lines) | which appliance is bridged, reconnect backoff 1–60 s, owner and stale checks, pairing checkpoints | **Step 6 (done here)**: `rusthinq_cloud::link`; **step 7**: the daemon runs it (`rusthinq-bridge/host.rs`) |
 | Bridge registry | `rusthinq-bridge/devices.rs` (removed) | registration, bind and unbind to the appliance session, downlink routing | **Step 4 (done here)**; in `link` since step 7 |
 | Account notifications | `rusthinq-bridge/notifications.rs` | read-only MQTT subscription to account events | **Step 5 (done here)**; the RSA identity stays with the host |
-| Firmware relay | `rusthinq-bridge/passthrough.rs`, `firmware.rs` | HTTPS relay of firmware downloads; `firmware.rs` policy is already pure | `firmware.rs` moves as is; the relay stays a host job |
+| Firmware relay | `rusthinq-bridge/passthrough.rs`, `firmware.rs` | HTTPS relay of firmware downloads; `firmware.rs` policy is already pure | **Done**: the policy and the front door's choices are `rusthinq_cloud::firmware`; the daemon's `passthrough.rs` and the wasm host's `js/firmware.mjs` read the ClientHello and pipe |
 | DNS | `rusthinq-bridge/resolver.rs` | DoH or plain DNS for LG hosts (0.1 `[bridge] dns`) | Host: a wasm host uses the platform's resolver. The wire encoding can move if a host needs it |
 | Outbound TLS | `rusthinq-bridge/transport.rs` | client certificate TLS to LG, ThinQ1 TLS profile | Host |
 | External MQTT, retained cleanup, MQTT commands | `rusthinq-app/external_mqtt.rs`, `cleanup_mqtt.rs`, `retained_cleanup.rs`, `mqtt_commands.rs` | publishing to the user's broker | Daemon only: a consumer adapter, not core |
@@ -150,7 +150,7 @@ own tests on a clock the test holds.
   `lg` option. `js/lg.test.mjs` runs it end to end against a simulated LG.
 - The daemon did not use `link` yet; step 7 below moved it.
 - Not in `link`: the account notification subscription (the `notify_*` ops still offer it),
-  the firmware relay, and DNS (the host's resolver).
+  the firmware relay (`rusthinq_cloud::firmware`, below), and DNS (the host's resolver).
 
 ## Step 7 notes
 
@@ -202,3 +202,26 @@ The same rules hold for every sans-IO core (`rusthinq-protocol`, `-broker`, `-ce
 `link` is one module per concern: `link/mod.rs` (the API, the inputs and the flow driver),
 `account_jobs.rs` (sign-in, renewal, logout and the credential store), `operations.rs` (the
 operations and their flows) and `sessions.rs` (one cloud session per appliance).
+
+## Firmware relay
+
+An appliance downloads firmware over HTTPS from the host LG's command names. Its traffic comes
+here, so a download the bridge answered itself would fail. `rusthinq_cloud::firmware::Hosts`
+(moved from `rusthinq-bridge`) decides which TLS connections on the HTTPS port pass,
+untouched, to LG's real server: hosts LG's commands named (learned before the command reaches
+the appliance), and names whose local handshake failed, so the appliance's retry passes (0.1).
+The host's own names and an appliance's own endpoints (its deploy, once Ready) are never
+relayed. `Hosts::front_door` and `Hosts::handshake` are the front door's choices, so both
+hosts make them the same way:
+
+- the daemon: `rusthinq_server::tls` reads the ClientHello, `rusthinq_bridge::passthrough`
+  asks the policy and pipes; `cloud_devices.rs` learns each LG command, the runtime's pump
+  protects Ready deploys;
+- wasm: the runtime holds a `Hosts` with the LG bridge (`lg_open`'s `local_names`), learns in
+  `lg.rs` before a command goes to the broker and protects in the Ready hook;
+  `lg_firmware_route` and `lg_firmware_handshake` answer `js/firmware.mjs`, which reads the
+  ClientHello and pipes or hands the connection to the local TLS server.
+
+Resolving LG's real address is the host's: the daemon uses DoH when configured; a Node host
+passes `connect`. Where the network's DNS points LG's names at the host, the system resolver
+would loop back.
