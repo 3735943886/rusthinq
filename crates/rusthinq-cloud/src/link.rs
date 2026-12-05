@@ -7,9 +7,11 @@
 //!
 //! - what it knows about each appliance ([`Bridge::appliance`], [`Bridge::ready`]) and what the
 //!   appliance sent ([`Bridge::uplink`]);
-//! - commands ([`Bridge::command`]), answered by [`Output::Reply`];
+//! - commands ([`Bridge::command`]), answered by [`Output::Reply`] (the account's by
+//!   [`Output::AccountReply`]);
 //! - effects ([`Output::Effect`]: HTTPS, randomness, keys, signatures, RSA, X.509), answered
-//!   by [`Bridge::answer`]; stores ([`Output::Store`]) by [`Bridge::stored`];
+//!   by [`Bridge::answer`]; stores ([`Output::Store`], [`Output::Credentials`]) by
+//!   [`Bridge::stored`] and [`Bridge::credentials_stored`];
 //! - LG connections ([`Output::Connect`], [`Output::Write`], [`Output::Close`]) and their
 //!   events ([`Bridge::socket`]);
 //! - appliance commands ([`Output::BridgeState`], [`Output::Cloud`], [`Output::Send`]) and
@@ -125,8 +127,12 @@ pub enum Output {
         id: u64,
         bytes: Vec<u8>,
     },
-    /// Replace the stored account credentials (none: delete them).
-    Credentials(Option<Credentials>),
+    /// Replace the stored account credentials (none: delete them) atomically and durably,
+    /// in the order asked, then [`Bridge::credentials_stored`].
+    Credentials {
+        id: u64,
+        credentials: Option<Credentials>,
+    },
     /// Open a TCP+TLS connection within 10 s, then report it with [`Bridge::socket`].
     Connect {
         conn: u64,
@@ -168,6 +174,12 @@ pub enum Output {
         request: u64,
         result: Result<Value, Failure>,
     },
+    /// The answer to an account command ([`Command::Login`], [`Command::Complete`],
+    /// [`Command::Refresh`], [`Command::Logout`]), as the daemon's account answers it.
+    AccountReply {
+        request: u64,
+        result: Result<Value, account::Error>,
+    },
     /// A device's bridge status changed ([`Bridge::statuses`]).
     Status(String),
     /// The account's status changed ([`Bridge::account`]).
@@ -200,12 +212,18 @@ impl Failure {
     fn remote(error: &api::Error) -> Self {
         Self::new("remote", error.to_string())
     }
-    fn account(error: &account::Error) -> Self {
+    /// An account command's failure, for hosts that report kinds.
+    pub fn account(error: &account::Error) -> Self {
         let kind = match error {
+            account::Error::Busy => "busy",
+            account::Error::Stopped => "stopped",
             account::Error::InvalidInput => "invalid_input",
+            account::Error::Unavailable => "unavailable",
+            account::Error::Remote(_) => "remote",
+            account::Error::Storage => "storage",
+            account::Error::Cancelled => "cancelled",
             account::Error::Authentication(_) => "authentication",
             account::Error::Rejected(_) => "rejected",
-            _ => "remote",
         };
         Self::new(kind, error.to_string())
     }
@@ -222,14 +240,19 @@ pub struct Pair {
 }
 #[derive(Clone, Debug)]
 pub enum Command {
-    /// The LG sign-in page, for a country when signed out.
-    SignInUrl {
-        country: Option<String>,
+    /// The LG sign-in page for a country: `{url}`. The sign-in it starts replaces any earlier
+    /// one; signing in again replaces the account.
+    Login {
+        country: String,
     },
-    /// The URL LG's sign-in ended on.
-    SignIn {
-        callback: String,
+    /// The URL LG's sign-in ended on: the credentials are stored, then the account is used.
+    Complete {
+        url: String,
     },
+    /// Sign in again with the stored credentials.
+    Refresh,
+    /// At once: the account stops being used and what was admitted before is cancelled. Then
+    /// the stored credentials are deleted.
     Logout,
     Pair(Pair),
     /// Pairing material as `rusthinqctl migrate` converts a 0.1 registration.
@@ -264,9 +287,14 @@ pub struct Status {
 #[serde(rename_all = "camelCase")]
 pub struct AccountStatus {
     pub logged_in: bool,
+    /// The signed-in account's LG user number.
     pub account: Option<String>,
-    pub country: String,
+    /// Credentials are stored.
+    pub stored: bool,
+    /// The stored credentials' country.
+    pub country: Option<String>,
     pub busy: bool,
+    /// How the last account command failed.
     pub error: Option<String>,
 }
 
@@ -303,7 +331,9 @@ const OPERATION: Duration = Duration::from_secs(60);
 enum Done {
     Url(Client, Result<String, api::Error>),
     SignedIn(Client, Result<api::Token, account::Error>),
-    Renewed(Client, Result<(), api::Error>),
+    /// With the credentials to store when the client is new.
+    Renewed(Client, Option<Credentials>, Result<(), api::Error>),
+    AccountFailed(account::Error),
     Operation(Result<Value, Failure>),
     Setup(Result<(), api::Error>),
 }
@@ -324,11 +354,23 @@ enum Slot {
     Operation,
     Setup(String),
 }
-enum AccountJob {
-    Url(u64),
-    SignIn(u64),
-    Renew,
+enum AccountAction {
+    Login(String),
+    Complete(String),
+    Refresh,
+    Logout,
 }
+/// The account command being carried out: its task runs in [`Slot::Account`], then it may
+/// wait for its credentials to be stored.
+struct AccountJob {
+    /// None for the renewal timer.
+    request: Option<u64>,
+    refreshing: bool,
+    /// The store it waits for, the client to use once stored, and its answer.
+    saving: Option<(u64, Option<Box<Client>>, Value)>,
+}
+/// Account commands waiting, as the daemon's queue.
+const ACCOUNT_QUEUE: usize = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Requester {
     Client(u64),
@@ -434,13 +476,23 @@ enum Cause {
 
 pub struct Bridge {
     now: Now,
-    client: Client,
+    client_id: String,
+    gateway: Option<String>,
+    /// The account in use, and the sign-in started by the last login.
+    active: Option<Client>,
+    pending: Option<Client>,
+    /// As last stored.
     credentials: Option<Credentials>,
+    /// Bumped by each logout: what was admitted before it is cancelled.
+    epoch: u64,
     renewal: Renewal,
     account_error: Option<String>,
+    logged_error: Option<String>,
     account_job: Option<AccountJob>,
     account_task: Option<Running>,
-    account_queue: VecDeque<(u64, Command)>,
+    account_queue: VecDeque<(Option<u64>, AccountAction, u64)>,
+    /// Credential stores asked for and not yet answered, in order.
+    saves: VecDeque<(u64, Option<Credentials>)>,
     pairings: Pairings,
     registry: Registry,
     appliances: BTreeMap<String, Appliance>,
@@ -451,6 +503,10 @@ pub struct Bridge {
     queue: VecDeque<(Requester, OpCommand)>,
     captured: BTreeMap<String, Registration>,
     storing: Option<(u64, pairings::Commit)>,
+    /// What each client operation in flight is, and on which device: for its log and status.
+    targets: BTreeMap<u64, (String, &'static str)>,
+    /// Failed operations on devices without a bridge, until one has its own status.
+    errors: BTreeMap<String, String>,
     reconcile_at: Duration,
     absent: BTreeSet<String>,
     next: u64,
@@ -522,6 +578,9 @@ async fn snapshot(io: &Io) -> Result<Pairings, Failure> {
         Reply::Pairings(pairings) => Ok(*pairings),
         _ => Err(Failure::stale()),
     }
+}
+fn not_signed_in() -> Failure {
+    Failure::new("not_signed_in", "cloud account is not logged in")
 }
 fn pairing_failure(error: pairings::Error) -> Failure {
     let kind = match error {
@@ -682,9 +741,10 @@ async fn adopt(
     Ok(json!({}))
 }
 /// The daemon's `Operation::Enable`.
+/// Disabling needs no account, as the daemon's.
 async fn enable(
     io: Io,
-    client: Client,
+    client: Option<Client>,
     device: String,
     incarnation: u64,
     enabled: bool,
@@ -700,6 +760,7 @@ async fn enable(
         .ok_or_else(Failure::stale)?;
     let material = record.material.ok_or_else(Failure::stale)?;
     if enabled {
+        let client = client.ok_or_else(not_signed_in)?;
         if client.account_identity() != Some(record.attempt.owner.account.as_str()) {
             return Err(Failure::stale());
         }
@@ -780,10 +841,10 @@ async fn reconcile(io: Io, client: Client, absent: BTreeSet<String>) -> Result<V
 
 impl Bridge {
     /// `client_id` is the LG client ID: 64 random hex digits (the daemon makes one per start).
-    /// `pairings` and `credentials` are what was stored; `country` is used until a sign-in.
+    /// `pairings` and `credentials` are what was stored. Nothing starts before the first
+    /// [`Bridge::tick`] (or other input): stored credentials then sign in at once.
     pub fn new(
         client_id: &str,
-        country: &str,
         pairings: Option<&[u8]>,
         credentials: Option<Credentials>,
         now: Now,
@@ -794,9 +855,10 @@ impl Bridge {
                 "the client ID is 64 hex digits",
             ));
         }
-        let country = credentials.as_ref().map_or(country, |c| c.country.as_str());
-        let client = Client::new(country, client_id)
-            .map_err(|_| Failure::new("invalid_input", "invalid country or client ID"))?;
+        if let Some(credentials) = &credentials {
+            account::country(&credentials.country)
+                .map_err(|_| Failure::new("invalid_input", "invalid stored country"))?;
+        }
         let pairings = match pairings {
             Some(bytes) => Pairings::load(bytes, pairings::CAPACITY),
             None => Pairings::new(pairings::CAPACITY),
@@ -806,13 +868,19 @@ impl Bridge {
             .map_err(|_| Failure::new("invalid_input", "invalid bridge limits"))?;
         let mut bridge = Self {
             now,
-            client,
+            client_id: client_id.into(),
+            gateway: None,
+            active: None,
+            pending: None,
             renewal: Renewal::new(credentials.is_some(), now.mono),
             credentials,
+            epoch: 0,
             account_error: None,
+            logged_error: None,
             account_job: None,
             account_task: None,
             account_queue: VecDeque::new(),
+            saves: VecDeque::new(),
             pairings,
             registry,
             appliances: BTreeMap::new(),
@@ -823,6 +891,8 @@ impl Bridge {
             queue: VecDeque::new(),
             captured: BTreeMap::new(),
             storing: None,
+            targets: BTreeMap::new(),
+            errors: BTreeMap::new(),
             reconcile_at: now.mono,
             absent: BTreeSet::new(),
             next: 0,
@@ -830,8 +900,15 @@ impl Bridge {
             out: Vec::new(),
         };
         bridge.sync();
-        bridge.advance();
         Ok(bridge)
+    }
+    /// Test seam: an LG-compatible gateway instead of LG's own.
+    pub fn with_gateway(mut self, gateway: &str) -> Result<Self, Failure> {
+        Client::new("KR", &self.client_id)
+            .and_then(|client| client.with_gateway(gateway))
+            .map_err(|_| Failure::new("invalid_input", "invalid gateway"))?;
+        self.gateway = Some(gateway.into());
+        Ok(self)
     }
     /// What to carry out, in order.
     pub fn take(&mut self) -> Vec<Output> {
@@ -853,7 +930,9 @@ impl Bridge {
                     paired: record.material.is_some(),
                     enabled: record.enabled,
                     connected: link.is_some_and(|l| l.connected),
-                    error: link.and_then(|l| l.error.clone()),
+                    error: link
+                        .and_then(|l| l.error.clone())
+                        .or_else(|| self.errors.get(&record.attempt.owner.device).cloned()),
                 }
             })
             .collect()
@@ -861,11 +940,21 @@ impl Bridge {
     pub fn account(&self) -> AccountStatus {
         AccountStatus {
             logged_in: self.signed_in().is_some(),
-            account: self.client.account_identity().map(str::to_owned),
-            country: self.client.country().to_owned(),
-            busy: self.account_task.is_some(),
+            account: self.identity(),
+            stored: self.credentials.is_some(),
+            country: self.credentials.as_ref().map(|c| c.country.clone()),
+            busy: self.account_job.is_some(),
             error: self.account_error.clone(),
         }
+    }
+    /// The signed-in account's client, for a host that reads LG on its own (the inventory,
+    /// notifications). It changes with each sign-in, renewal and logout.
+    pub fn client(&self) -> Option<&Client> {
+        self.signed_in()
+    }
+    /// Bumped by each logout.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
     pub fn next_deadline(&self) -> Option<Duration> {
         let mut deadlines = vec![self.renewal.next];
@@ -946,46 +1035,73 @@ impl Bridge {
     }
     pub fn command(&mut self, request: u64, command: Command, now: Now) {
         self.now = now;
+        let action = |action| Err::<OpCommand, _>(Ok(action));
         let operation = match command {
-            Command::SignInUrl { .. } | Command::SignIn { .. } => {
-                self.account_queue.push_back((request, command));
-                self.advance();
-                return;
-            }
+            Command::Login { country } => match account::country(&country) {
+                Ok(()) => action(AccountAction::Login(country)),
+                Err(error) => Err(Err(error)),
+            },
+            Command::Complete { url } => match account::code(&url) {
+                Ok(_) => action(AccountAction::Complete(url)),
+                Err(error) => Err(Err(error)),
+            },
+            Command::Refresh => action(AccountAction::Refresh),
             Command::Logout => {
-                self.logout();
-                self.reply(Requester::Client(request), Ok(json!({})));
+                self.logout(request);
                 self.advance();
                 return;
             }
-            Command::Pair(pair) => OpCommand::Pair(pair),
+            Command::Pair(pair) => Ok(OpCommand::Pair(pair)),
             Command::Adopt {
                 device,
                 incarnation,
                 archive,
-            } => OpCommand::Adopt {
+            } => Ok(OpCommand::Adopt {
                 device,
                 incarnation,
                 archive,
-            },
+            }),
             Command::Enable {
                 device,
                 incarnation,
                 enabled,
-            } => OpCommand::Enable {
+            } => Ok(OpCommand::Enable {
                 device,
                 incarnation,
                 enabled,
-            },
+            }),
             Command::Unpair {
                 device,
                 incarnation,
-            } => OpCommand::Unpair {
+            } => Ok(OpCommand::Unpair {
                 device,
                 incarnation,
                 registration: None,
-            },
+            }),
         };
+        let operation = match operation {
+            Ok(operation) => operation,
+            Err(Ok(action)) if self.account_queue.len() < ACCOUNT_QUEUE => {
+                self.account_queue
+                    .push_back((Some(request), action, self.epoch));
+                self.advance();
+                return;
+            }
+            Err(Ok(_)) => return self.account_refused(request, account::Error::Busy),
+            Err(Err(error)) => return self.account_refused(request, error),
+        };
+        let target = match &operation {
+            OpCommand::Pair(pair) => Some((pair.device.clone(), "pair")),
+            OpCommand::Adopt { device, .. } => Some((device.clone(), "adopt")),
+            OpCommand::Enable {
+                device, enabled, ..
+            } => Some((device.clone(), if *enabled { "enable" } else { "disable" })),
+            OpCommand::Unpair { device, .. } => Some((device.clone(), "unpair")),
+            OpCommand::Reconcile => None,
+        };
+        if let Some(target) = target {
+            self.targets.insert(request, target);
+        }
         self.enqueue(Requester::Client(request), operation);
         self.advance();
     }
@@ -1135,6 +1251,12 @@ impl Bridge {
                 self.drive(slot, Some(Answer::Slept));
             }
         }
+        // An operation ends with the account it runs for, as the daemon's.
+        if self.signed_in().is_none()
+            && let Some(operation) = self.operation.take()
+        {
+            self.finish_operation(operation.requester, Err(Failure::stale()));
+        }
         if let Some(operation) = self.operation.take_if(|op| op.deadline <= mono) {
             self.finish_operation(
                 operation.requester,
@@ -1151,29 +1273,89 @@ impl Bridge {
         self.advance();
     }
 
-    // The account.
+    // The account, as the daemon's account runtime: one command at a time, credentials
+    // stored before the account they sign in is used, logout at once.
 
     fn signed_in(&self) -> Option<&Client> {
-        Some(&self.client)
+        self.active
+            .as_ref()
             .filter(|c| c.authenticated(self.now.mono) && c.account_identity().is_some())
     }
-    fn logout(&mut self) {
-        self.account_task = None;
-        self.account_job = None;
-        let before = self.client.account_identity().map(str::to_owned);
-        self.client.logout();
-        self.credentials = None;
-        self.out.push(Output::Credentials(None));
-        self.renewal = Renewal::new(false, self.now.mono);
-        self.account_error = None;
-        if before.is_some() {
+    fn identity(&self) -> Option<String> {
+        self.signed_in()
+            .and_then(|c| c.account_identity())
+            .map(str::to_owned)
+    }
+    fn fresh_client(&self, country: &str) -> Result<Client, account::Error> {
+        let client =
+            Client::new(country, &self.client_id).map_err(|_| account::Error::InvalidInput)?;
+        match &self.gateway {
+            Some(gateway) => client
+                .with_gateway(gateway)
+                .map_err(|_| account::Error::InvalidInput),
+            None => Ok(client),
+        }
+    }
+    fn account_refused(&mut self, request: u64, error: account::Error) {
+        self.out.push(Output::AccountReply {
+            request,
+            result: Err(error),
+        });
+    }
+    fn save_credentials(&mut self, credentials: Option<Credentials>) -> u64 {
+        let id = self.next_id();
+        self.saves.push_back((id, credentials.clone()));
+        self.out.push(Output::Credentials { id, credentials });
+        id
+    }
+    /// The account in use changed: reconcile again, and when it is another account (or none),
+    /// what ran for the old one ends.
+    fn set_active(&mut self, client: Option<Client>) {
+        let before = self.identity();
+        self.active = client;
+        self.absent.clear();
+        self.reconcile_at = self.now.mono;
+        if self.identity() != before {
             self.account_changed();
         }
+    }
+    fn logout(&mut self, request: u64) {
+        self.epoch += 1;
+        // A logout already on its way finishes; anything else admitted before is cancelled.
+        if self
+            .account_job
+            .as_ref()
+            .is_some_and(|job| job.saving.as_ref().is_none_or(|s| s.1.is_some()))
+        {
+            // What it asked and the host has not taken yet is never carried out.
+            if let Some(Running {
+                wait: Wait::External(id),
+                ..
+            }) = self.account_task.take()
+            {
+                self.out
+                    .retain(|output| !matches!(output, Output::Effect { id: i, .. } if *i == id));
+            }
+            if let Some(request) = self.account_job.take().and_then(|job| job.request) {
+                self.account_refused(request, account::Error::Cancelled);
+            }
+        }
+        for (request, _, _) in std::mem::take(&mut self.account_queue) {
+            if let Some(request) = request {
+                self.account_refused(request, account::Error::Cancelled);
+            }
+        }
+        self.pending = None;
+        self.renewal.next = None;
+        self.set_active(None);
+        if let Some(operation) = self.operation.take() {
+            self.finish_operation(operation.requester, Err(Failure::stale()));
+        }
+        self.account_queue
+            .push_back((Some(request), AccountAction::Logout, self.epoch));
         self.out.push(Output::Account);
     }
     fn account_changed(&mut self) {
-        self.absent.clear();
-        self.reconcile_at = self.now.mono;
         if let Some(operation) = self.operation.take() {
             self.finish_operation(operation.requester, Err(Failure::stale()));
         }
@@ -1190,148 +1372,193 @@ impl Bridge {
         }
     }
     fn start_account(&mut self) {
-        if self.account_task.is_some() {
+        if self.account_job.is_some() {
             return;
         }
-        if let Some((request, command)) = self.account_queue.pop_front() {
-            let (job, task) = match command {
-                Command::SignInUrl { country } => {
-                    let mut client = self.client.clone();
-                    if let Some(country) = country {
-                        if self.client.account_identity().is_some()
-                            && country != self.client.country()
-                        {
-                            self.reply(
-                                Requester::Client(request),
-                                Err(Failure::new(
-                                    "invalid_input",
-                                    "log out before changing the country",
-                                )),
-                            );
-                            return self.start_account();
-                        }
-                        if client.set_country(&country).is_err() {
-                            self.reply(
-                                Requester::Client(request),
-                                Err(Failure::new("invalid_input", "invalid country")),
-                            );
-                            return self.start_account();
-                        }
-                    }
-                    (
-                        AccountJob::Url(request),
-                        client
-                            .sign_in_url()
-                            .map(|(client, result)| Done::Url(client, result)),
-                    )
+        let (request, action, epoch) = match self.account_queue.pop_front() {
+            Some(next) => next,
+            None if self.renewal.next.is_some_and(|at| at <= self.now.mono) => {
+                (None, AccountAction::Refresh, self.epoch)
+            }
+            None => return,
+        };
+        if epoch != self.epoch {
+            if let Some(request) = request {
+                self.account_refused(request, account::Error::Cancelled);
+            }
+            return self.start_account();
+        }
+        let refreshing = matches!(action, AccountAction::Refresh);
+        self.account_job = Some(AccountJob {
+            request,
+            refreshing,
+            saving: None,
+        });
+        // An attempt in progress shows no error.
+        self.account_error = None;
+        self.out.push(Output::Account);
+        let task = match action {
+            AccountAction::Login(country) => match self.fresh_client(&country) {
+                Ok(client) => client
+                    .sign_in_url()
+                    .map(|(client, result)| Done::Url(client, result)),
+                Err(error) => return self.account_finished(Err(error)),
+            },
+            AccountAction::Complete(url) => {
+                let code = match account::code(&url) {
+                    Ok(code) => code,
+                    Err(error) => return self.account_finished(Err(error)),
+                };
+                let Some(client) = self.pending.take() else {
+                    return self.account_finished(Err(account::Error::Unavailable));
+                };
+                account::complete(client, code, self.now.unix_ms)
+                    .map(|(client, result)| Done::SignedIn(client, result))
+            }
+            AccountAction::Refresh => {
+                let Some(credentials) = self.credentials.clone() else {
+                    return self.account_finished(Err(account::Error::Unavailable));
+                };
+                // The account in use renews in place; otherwise a new client signs in, and
+                // is used once its credentials are stored again.
+                let (client, store) = match &self.active {
+                    Some(client) => (client.clone(), None),
+                    None => match self.fresh_client(&credentials.country) {
+                        Ok(client) => (client, Some(credentials.clone())),
+                        Err(error) => return self.account_finished(Err(error)),
+                    },
+                };
+                client
+                    .authenticate(credentials.refresh)
+                    .map(move |(client, result)| Done::Renewed(client, store, result))
+            }
+            AccountAction::Logout => {
+                let id = self.save_credentials(None);
+                if let Some(job) = self.account_job.as_mut() {
+                    job.saving = Some((id, None, json!({ "ok": true })));
                 }
-                Command::SignIn { callback } => match account::code(&callback) {
-                    Ok(code) => (
-                        AccountJob::SignIn(request),
-                        account::complete(self.client.clone(), code, self.now.unix_ms)
-                            .map(|(client, result)| Done::SignedIn(client, result)),
-                    ),
-                    Err(error) => {
-                        self.reply(Requester::Client(request), Err(Failure::account(&error)));
-                        return self.start_account();
-                    }
-                },
-                _ => return self.start_account(),
-            };
-            self.account_job = Some(job);
-            self.account_task = Some(Running {
-                task,
-                wait: Wait::Running,
-            });
-            self.out.push(Output::Account);
-            self.drive(Slot::Account, None);
-            return;
-        }
-        let due = self.renewal.next.is_some_and(|at| at <= self.now.mono);
-        if let (true, Some(credentials)) = (due, &self.credentials) {
-            let refresh = credentials.refresh.clone();
-            self.renewal.next = None;
-            self.account_job = Some(AccountJob::Renew);
-            self.account_task = Some(Running {
-                task: self
-                    .client
-                    .authenticate(refresh)
-                    .map(|(client, result)| Done::Renewed(client, result)),
-                wait: Wait::Running,
-            });
-            self.drive(Slot::Account, None);
-        }
+                return;
+            }
+        };
+        self.account_task = Some(Running {
+            task,
+            wait: Wait::Running,
+        });
+        self.drive(Slot::Account, None);
     }
     fn account_done(&mut self, done: Done) {
-        let job = self.account_job.take();
-        let before = self.client.account_identity().map(str::to_owned);
-        match (job, done) {
-            (Some(AccountJob::Url(request)), Done::Url(client, result)) => {
-                self.client = client;
-                let result = result
-                    .map(|url| json!({ "url": url }))
-                    .map_err(|e| Failure::account(&account::classify(e)));
-                self.reply(Requester::Client(request), result);
+        let ok = json!({ "ok": true });
+        let (client, credentials) = match done {
+            Done::Url(client, result) => {
+                let result = result.map_err(account::classify).map(|url| {
+                    self.pending = Some(client);
+                    json!({ "url": url })
+                });
+                return self.account_finished(result);
             }
-            (Some(AccountJob::SignIn(request)), Done::SignedIn(client, result)) => {
-                let result = match result {
-                    Ok(token) => {
-                        self.client = client;
-                        self.credentials = Some(Credentials {
-                            country: self.client.country().to_owned(),
-                            refresh: token.refresh_token().to_owned(),
-                        });
-                        self.out.push(Output::Credentials(self.credentials.clone()));
-                        self.renewed();
-                        Ok(json!({ "account": self.client.account_identity() }))
-                    }
-                    Err(error) => {
-                        self.client = client;
-                        Err(Failure::account(&error))
-                    }
+            Done::SignedIn(client, Ok(token)) => {
+                let credentials = Credentials {
+                    country: client.country().to_owned(),
+                    refresh: token.refresh_token().to_owned(),
                 };
-                self.reply(Requester::Client(request), result);
+                (client, credentials)
             }
-            (Some(AccountJob::Renew), Done::Renewed(client, result)) => match result {
-                Ok(()) => {
-                    self.client = client;
-                    self.renewed();
-                }
-                Err(error) => {
-                    let error = account::classify(error);
-                    self.renewal.failed(&error, self.now.mono);
-                    let text = error.to_string();
-                    if self.account_error.as_deref() != Some(text.as_str()) {
-                        self.log(
-                            Level::Warn,
-                            None,
-                            "cloud account failed",
-                            json!({ "error": text }),
-                        );
-                        self.account_error = Some(text);
-                    }
-                }
-            },
-            _ => {}
-        }
-        if self.client.account_identity().map(str::to_owned) != before {
-            self.account_changed();
-        }
-        self.out.push(Output::Account);
-        // Links waiting for a signed-in account look again.
-        let devices: Vec<String> = self.links.keys().cloned().collect();
-        for device in devices {
-            self.evaluate(&device);
+            Done::Renewed(client, None, Ok(())) => {
+                self.set_active(Some(client));
+                return self.account_finished(Ok(ok));
+            }
+            Done::Renewed(client, Some(credentials), Ok(())) => (client, credentials),
+            Done::SignedIn(_, Err(error)) | Done::AccountFailed(error) => {
+                return self.account_finished(Err(error));
+            }
+            Done::Renewed(_, _, Err(error)) => {
+                return self.account_finished(Err(account::classify(error)));
+            }
+            _ => return,
+        };
+        // Stored first, so a restart signs in to the account in use.
+        let id = self.save_credentials(Some(credentials));
+        if let Some(job) = self.account_job.as_mut() {
+            job.saving = Some((id, Some(Box::new(client)), ok));
         }
     }
+    fn account_finished(&mut self, result: Result<Value, account::Error>) {
+        self.account_task = None;
+        let Some(job) = self.account_job.take() else {
+            return;
+        };
+        if job.refreshing {
+            match &result {
+                Ok(_) => self.renewed(),
+                Err(error) => {
+                    self.renewal.failed(error, self.now.mono);
+                    if matches!(error, account::Error::Authentication(_)) {
+                        self.set_active(None);
+                    }
+                }
+            }
+        }
+        self.account_error = result.as_ref().err().map(ToString::to_string);
+        if self.account_error != self.logged_error {
+            let logged_in = self.signed_in().is_some();
+            match &self.account_error {
+                Some(error) => self.log(
+                    Level::Warn,
+                    None,
+                    "cloud account failed",
+                    json!({ "error": error, "logged_in": logged_in }),
+                ),
+                None => self.log(
+                    Level::Info,
+                    None,
+                    "cloud account recovered",
+                    json!({ "logged_in": logged_in }),
+                ),
+            }
+            self.logged_error = self.account_error.clone();
+        }
+        if let Some(request) = job.request {
+            self.out.push(Output::AccountReply { request, result });
+        }
+        self.out.push(Output::Account);
+    }
     fn renewed(&mut self) {
-        if let Some(expires) = self.client.expires_at() {
+        if let Some(expires) = self.active.as_ref().and_then(Client::expires_at) {
             let remaining = expires.saturating_sub(self.now.mono);
             self.renewal.succeeded(remaining, self.now.mono);
         }
-        if self.account_error.take().is_some() {
-            self.log(Level::Info, None, "cloud account recovered", json!({}));
+    }
+    /// The credentials asked for by [`Output::Credentials`] `id` were stored, or not.
+    pub fn credentials_stored(&mut self, id: u64, result: Result<(), String>, now: Now) {
+        self.now = now;
+        let Some(position) = self.saves.iter().position(|(i, _)| *i == id) else {
+            return;
+        };
+        let Some((_, credentials)) = self.saves.remove(position) else {
+            return;
+        };
+        if result.is_ok() {
+            self.credentials = credentials;
         }
+        let waiting = self
+            .account_job
+            .as_ref()
+            .and_then(|job| job.saving.as_ref())
+            .is_some_and(|(i, _, _)| *i == id);
+        if waiting {
+            let saving = self.account_job.as_mut().and_then(|job| job.saving.take());
+            let outcome = match (result, saving) {
+                (Ok(()), Some((_, client, reply))) => {
+                    if let Some(client) = client {
+                        self.set_active(Some(*client));
+                    }
+                    Ok(reply)
+                }
+                _ => Err(account::Error::Storage),
+            };
+            self.account_finished(outcome);
+        }
+        self.advance();
     }
 
     // Operations.
@@ -1372,13 +1599,22 @@ impl Bridge {
             }
             None => return,
         };
-        let client = match self.signed_in() {
-            Some(client) => client.clone(),
+        let disabling = matches!(command, OpCommand::Enable { enabled: false, .. });
+        let (client, signed_in) = match self.signed_in() {
+            Some(client) => (client.clone(), true),
+            // Never signed in: the flow does not use it.
+            None if disabling => match self.fresh_client("KR") {
+                Ok(client) => (client, false),
+                Err(error) => {
+                    self.finish_operation(requester, Err(Failure::account(&error)));
+                    return self.start_operation();
+                }
+            },
             None => {
                 let failure = if matches!(command, OpCommand::Reconcile) {
                     Failure::stale()
                 } else {
-                    Failure::new("not_signed_in", "cloud account is not logged in")
+                    not_signed_in()
                 };
                 self.finish_operation(requester, Err(failure));
                 return self.start_operation();
@@ -1399,7 +1635,10 @@ impl Bridge {
                 device,
                 incarnation,
                 enabled,
-            } => Task::new(move |io| enable(io, client, device, incarnation, enabled)),
+            } => {
+                let client = signed_in.then_some(client);
+                Task::new(move |io| enable(io, client, device, incarnation, enabled))
+            }
             OpCommand::Unpair {
                 device,
                 incarnation,
@@ -1461,13 +1700,37 @@ impl Bridge {
             Requester::Client(request) | Requester::Deregister(request) => request,
             Requester::Reconcile => return,
         };
-        if let (Requester::Client(_), Err(error)) = (requester, &result) {
-            self.log(
-                Level::Warn,
-                None,
-                "bridge operation failed",
-                json!({ "kind": error.kind, "error": error.message }),
-            );
+        if let Requester::Client(request) = requester {
+            let (device, operation) = self
+                .targets
+                .remove(&request)
+                .map_or((None, ""), |(device, operation)| (Some(device), operation));
+            match &result {
+                Ok(_) => self.log(
+                    Level::Info,
+                    device.as_deref(),
+                    "bridge operation completed",
+                    json!({ "operation": operation }),
+                ),
+                Err(error) => {
+                    self.log(
+                        Level::Warn,
+                        device.as_deref(),
+                        "bridge operation failed",
+                        json!({ "operation": operation, "kind": error.kind, "error": error.message }),
+                    );
+                    // The device's status says why, as the daemon's did.
+                    if let Some(device) = device {
+                        match self.links.get_mut(&device) {
+                            Some(link) => link.error = Some(error.message.clone()),
+                            None => {
+                                self.errors.insert(device.clone(), error.message.clone());
+                            }
+                        }
+                        self.out.push(Output::Status(device));
+                    }
+                }
+            }
         }
         if let (Requester::Deregister(_), Ok(_)) = (requester, &result) {
             // Deregistered: the registry no longer holds what was captured for it.
@@ -1529,18 +1792,9 @@ impl Bridge {
                 Step::Done(done) => return self.done(slot, done),
                 Step::Stalled => {
                     let failed = match &slot {
-                        Slot::Account => match self.account_job {
-                            Some(AccountJob::Renew) | None => {
-                                Done::Renewed(self.client.clone(), Err(api::Error::Crypto))
-                            }
-                            Some(AccountJob::Url(_)) => {
-                                Done::Url(self.client.clone(), Err(api::Error::Crypto))
-                            }
-                            Some(AccountJob::SignIn(_)) => Done::SignedIn(
-                                self.client.clone(),
-                                Err(account::Error::Remote(api::Error::Crypto)),
-                            ),
-                        },
+                        Slot::Account => {
+                            Done::AccountFailed(account::Error::Remote(api::Error::Crypto))
+                        }
                         Slot::Operation => {
                             Done::Operation(Err(Failure::new("remote", "flow stalled")))
                         }
@@ -1643,10 +1897,7 @@ impl Bridge {
     }
     /// Start whatever is due.
     fn advance(&mut self) {
-        let due = self.renewal.next.is_some_and(|at| at <= self.now.mono);
-        if !self.account_queue.is_empty() || due {
-            self.start_account();
-        }
+        self.start_account();
         self.start_operation();
         // A token that expired ends the sessions that used it.
         let devices: Vec<String> = self.links.keys().cloned().collect();
@@ -1733,6 +1984,15 @@ impl Bridge {
             if !records.iter().any(|r| &r.attempt.owner.device == device) {
                 let _ = self.registry.deregistered(&status.registration);
                 self.out.push(Output::Status(device.clone()));
+            }
+        }
+        // An operation's error stays with the device: in its bridge once it has one.
+        let errors = std::mem::take(&mut self.errors);
+        for (device, error) in errors {
+            if let Some(link) = self.links.get_mut(&device) {
+                link.error.get_or_insert(error);
+            } else if records.iter().any(|r| r.attempt.owner.device == device) {
+                self.errors.insert(device, error);
             }
         }
         let devices: Vec<String> = self.links.keys().cloned().collect();

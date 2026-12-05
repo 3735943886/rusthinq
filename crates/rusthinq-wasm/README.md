@@ -53,9 +53,11 @@ const { outputs, error } = engine.invoke({ id: 'dev1', generation, function: '__
   `https.createServer(tlsOptions(authority, name), https(authority, { hostname: name },
   { onMetadata: (m) => host.metadata(m) }))`. Types are in `js/https.d.mts`.
 - **The LG bridge.** With an `lg` option, `RuntimeHost` runs the daemon's bridge too, so the
-  ThinQ app keeps working: `lg: { country, load, savePairings, saveCredentials }`, then
-  `host.lg('sign_in_url')`, `host.lg('sign_in', { callback })`, `host.lg('pair', { device,
-  alias })`, `enable`, `unpair`, `logout`, and `host.lgStatus()`. The core is
+  ThinQ app keeps working: `lg: { load, savePairings, saveCredentials }`, then
+  `host.lg('login', { country })` (LG's sign-in page), `host.lg('complete', { url })` (where it
+  ended), `host.lg('pair', { device, alias })`, `enable`, `unpair`, `refresh`, `logout`, and
+  `host.lgStatus()`. The account behaves as the daemon's: credentials are stored before a
+  sign-in is used, and a logout cancels what was asked before it. The core is
   `rusthinq_cloud::link` (account, pairings, operations, one cloud session per appliance) inside
   the runtime (`src/lg.rs`); `js/cloud.mjs` answers what it asks of Node (HTTPS, keys,
   signatures, RSA, X.509 checks) and opens LG's TLS connections. The saved pairings and

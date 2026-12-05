@@ -758,6 +758,7 @@ pub(crate) fn dispatch(
         "lg_command" => with_lg(runtime, broker, request, Lg::command),
         "lg_answer" => with_lg(runtime, broker, request, Lg::answer),
         "lg_stored" => with_lg(runtime, broker, request, Lg::stored),
+        "lg_credentials_stored" => with_lg(runtime, broker, request, Lg::credentials_stored),
         "lg_socket" => with_lg(runtime, broker, request, Lg::socket),
         "lg_status" => match runtime {
             Slot::Open(open) => open

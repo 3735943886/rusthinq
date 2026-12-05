@@ -41,8 +41,6 @@ export interface LgCredentials {
   refresh: string;
 }
 export interface LgOptions {
-  /** Two capital letters; the stored credentials' country wins. */
-  country: string;
   /** What `savePairings` and `saveCredentials` last stored; either may be null. */
   load: () =>
     | Promise<{ pairings?: Uint8Array | null; credentials?: LgCredentials | null } | null>
@@ -50,7 +48,7 @@ export interface LgOptions {
     | null;
   /** Replace the pairings (device keys: secret) atomically; resolve only once durable. */
   savePairings: (bytes: Uint8Array) => Promise<void> | void;
-  /** Store the credentials, or delete them for null. */
+  /** Replace the credentials, or delete them for null, atomically; resolve only once durable. */
   saveCredentials: (credentials: LgCredentials | null) => Promise<void> | void;
   /** Replaces `https.request` (tests). */
   request?: typeof import('node:https').request;
@@ -58,15 +56,28 @@ export interface LgOptions {
   connect?: typeof import('node:tls').connect;
 }
 export type LgCommand =
-  | ['sign_in_url', { country?: string }]
-  | ['sign_in', { callback: string }]
+  /** LG's sign-in page for the country: `{url}`. */
+  | ['login', { country: string }]
+  /** The URL the sign-in ended on. */
+  | ['complete', { url: string }]
+  | ['refresh', {}]
   | ['logout', {}]
   | ['pair', { device: string; alias: string; model?: string; device_type?: string; thinq2?: boolean; incarnation?: number }]
   | ['adopt', { device: string; archive: unknown; incarnation?: number }]
   | ['enable', { device: string; enabled: boolean; incarnation?: number }]
   | ['unpair', { device: string; incarnation?: number }];
 export interface LgStatus {
-  account: { loggedIn: boolean; account: string | null; country: string; busy: boolean; error: string | null };
+  account: {
+    loggedIn: boolean;
+    /** The LG user number. */
+    account: string | null;
+    /** Credentials are stored, and their country. */
+    stored: boolean;
+    country: string | null;
+    busy: boolean;
+    /** How the last account command failed. */
+    error: string | null;
+  };
   devices: {
     device: string;
     incarnation: number;

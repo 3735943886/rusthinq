@@ -41,6 +41,7 @@ struct Host {
     replies: Vec<Value>,
     sent: Vec<Value>,
     stored: Vec<Vec<u8>>,
+    credentials: Vec<Value>,
     other: Vec<Value>,
 }
 impl Host {
@@ -62,6 +63,9 @@ impl Host {
                         panic!("{effect}")
                     };
                     next = Some(json!({ "op": "lg_answer", "id": effect["id"], "answer": answer }));
+                } else if let Some(saved) = item.get("lg_credentials") {
+                    self.credentials.push(saved["credentials"].clone());
+                    next = Some(json!({ "op": "lg_credentials_stored", "id": saved["id"] }));
                 } else if let Some(store) = item.get("lg_store") {
                     self.stored
                         .push(STANDARD.decode(store["b64"].as_str().unwrap()).unwrap());
@@ -97,12 +101,13 @@ fn the_bridge_signs_in_from_stored_credentials_and_unpairs_through_the_host() {
         ],
         sent: Vec::new(),
         stored: Vec::new(),
+        credentials: Vec::new(),
         other: Vec::new(),
     };
     let response = call(
         &mut engine,
         json!({
-            "op": "lg_open", "client_id": "c".repeat(64), "country": "KR",
+            "op": "lg_open", "client_id": "c".repeat(64),
             "pairings_b64": paired(), "credentials": { "country": "KR", "refresh": "refresh" },
         }),
     );
@@ -110,6 +115,12 @@ fn the_bridge_signs_in_from_stored_credentials_and_unpairs_through_the_host() {
     let status = call(&mut engine, json!({ "op": "lg_status" }));
     assert_eq!(status["account"]["loggedIn"], true, "{status}");
     assert_eq!(status["account"]["account"], "user");
+    assert_eq!(status["account"]["stored"], true);
+    // The restored sign-in stored its credentials again before it was used.
+    assert_eq!(
+        host.credentials,
+        [json!({ "country": "KR", "refresh": "refresh" })]
+    );
     assert_eq!(
         status["devices"],
         json!([{ "device": "d", "incarnation": 1, "attempt": 1, "paired": true,
@@ -152,6 +163,27 @@ fn the_bridge_signs_in_from_stored_credentials_and_unpairs_through_the_host() {
     );
     let status = call(&mut engine, json!({ "op": "lg_status" }));
     assert_eq!(status["devices"], json!([]));
+
+    // A callback from elsewhere is refused before anything is asked of LG.
+    let response = call(
+        &mut engine,
+        json!({ "op": "lg_command", "request": 3, "command": "complete",
+                "url": "https://evil.example/login/iabClose?code=x" }),
+    );
+    assert_eq!(
+        response["out"][0]["reply"]["error"]["kind"],
+        "invalid_input"
+    );
+    let response = call(
+        &mut engine,
+        json!({ "op": "lg_command", "request": 4, "command": "logout" }),
+    );
+    host.settle(&mut engine, response);
+    assert_eq!(host.credentials.last(), Some(&Value::Null));
+    assert!(
+        host.other.iter().any(|item| item["reply"]
+            == json!({ "request": 4, "error": null, "result": { "ok": true } })),
+    );
 }
 
 #[test]
@@ -172,8 +204,7 @@ fn lg_ops_need_an_open_runtime_and_bridge() {
     assert!(refused.contains("not_open"), "{refused}");
     let refused = handle(
         &mut engine,
-        &json!({ "op": "lg_open", "client_id": "short", "country": "KR", "mono_ms": 0, "unix_ms": 0 })
-            .to_string(),
+        &json!({ "op": "lg_open", "client_id": "short", "mono_ms": 0, "unix_ms": 0 }).to_string(),
     );
     assert!(refused.contains("invalid_input"), "{refused}");
 }

@@ -83,20 +83,31 @@ struct Host {
     hold: bool,
     held: Vec<u64>,
     stored: Vec<Vec<u8>>,
+    /// Credentials stored, in order; held back as stores are.
+    credentials: Vec<Option<Credentials>>,
+    held_credentials: Vec<u64>,
     /// What the host has to carry out itself.
     out: Vec<Output>,
 }
 impl Host {
     fn new(pairings: Option<&[u8]>, replies: Vec<(u16, Value)>) -> Self {
-        let now = Now {
-            mono: Duration::from_secs(1000),
-            unix_ms: 1_577_836_800_000,
-        };
         let credentials = Credentials {
             country: "KR".into(),
             refresh: "refresh".into(),
         };
-        let bridge = Bridge::new(&"c".repeat(64), "KR", pairings, Some(credentials), now).unwrap();
+        Self::open(pairings, Some(credentials), replies)
+    }
+    fn open(
+        pairings: Option<&[u8]>,
+        credentials: Option<Credentials>,
+        replies: Vec<(u16, Value)>,
+    ) -> Self {
+        let now = Now {
+            mono: Duration::from_secs(1000),
+            unix_ms: 1_577_836_800_000,
+        };
+        let mut bridge = Bridge::new(&"c".repeat(64), pairings, credentials, now).unwrap();
+        bridge.tick(now);
         let mut host = Self {
             bridge,
             now,
@@ -105,6 +116,8 @@ impl Host {
             hold: false,
             held: Vec::new(),
             stored: Vec::new(),
+            credentials: Vec::new(),
+            held_credentials: Vec::new(),
             out: Vec::new(),
         };
         host.settle();
@@ -130,6 +143,14 @@ impl Host {
                     Output::Store { id, bytes } => {
                         self.stored.push(bytes);
                         self.held.push(id);
+                    }
+                    Output::Credentials { id, credentials } => {
+                        self.credentials.push(credentials);
+                        if self.hold {
+                            self.held_credentials.push(id);
+                        } else {
+                            self.bridge.credentials_stored(id, Ok(()), self.now);
+                        }
                     }
                     other => self.out.push(other),
                 }
@@ -486,7 +507,14 @@ fn signing_out_ends_the_bridge_and_refuses_operations() {
     host.bridge.command(1, Command::Logout, host.now);
     host.settle();
     let out = host.take();
-    assert!(out.iter().any(|o| matches!(o, Output::Credentials(None))));
+    assert!(matches!(host.credentials.last(), Some(None)));
+    assert!(out.iter().any(|o| matches!(
+        o,
+        Output::AccountReply {
+            request: 1,
+            result: Ok(_)
+        }
+    )));
     assert!(
         out.iter()
             .any(|o| matches!(o, Output::Close { conn: c } if *c == conn))
@@ -509,10 +537,180 @@ fn signing_out_ends_the_bridge_and_refuses_operations() {
         )),
         "{out:?}"
     );
+    // The device's status says why.
+    assert_eq!(
+        host.bridge.statuses()[0].error.as_deref(),
+        Some("cloud account is not logged in")
+    );
     host.advance(Duration::from_secs(120));
     assert!(
         host.take()
             .iter()
             .all(|o| !matches!(o, Output::Connect { .. }))
     );
+}
+
+fn account_reply(out: &[Output], request: u64) -> &Result<Value, rusthinq_cloud::account::Error> {
+    out.iter()
+        .find_map(|o| match o {
+            Output::AccountReply { request: r, result } if *r == request => Some(result),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no reply to {request} in {out:?}"))
+}
+
+#[test]
+fn signing_in_stores_the_credentials_before_the_account_is_used() {
+    let api = "https://api.example/";
+    let mut host = Host::open(None, None, Vec::new());
+    assert!(!host.bridge.account().stored);
+    // Completing without a sign-in page started is refused, as is a callback from elsewhere.
+    host.bridge.command(
+        1,
+        Command::Complete {
+            url: "https://kr.m.lgaccount.com/login/iabClose?code=abc".into(),
+        },
+        host.now,
+    );
+    host.bridge.command(
+        2,
+        Command::Complete {
+            url: "https://evil.example/login/iabClose?code=abc".into(),
+        },
+        host.now,
+    );
+    host.settle();
+    let out = host.take();
+    assert!(matches!(
+        account_reply(&out, 1),
+        Err(rusthinq_cloud::account::Error::Unavailable)
+    ));
+    assert!(matches!(
+        account_reply(&out, 2),
+        Err(rusthinq_cloud::account::Error::InvalidInput)
+    ));
+
+    host.replies.push_back(ok(
+        json!({ "uris": { "empFrontBaseUri2": api, "empOauthBaseUri": api }, "thinq2Uri": api }),
+    ));
+    host.bridge.command(
+        3,
+        Command::Login {
+            country: "KR".into(),
+        },
+        host.now,
+    );
+    host.settle();
+    let out = host.take();
+    let url = account_reply(&out, 3).as_ref().unwrap()["url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(url.starts_with("https://api.example/signin?"), "{url}");
+
+    host.replies.extend([
+        (
+            200,
+            json!({ "access_token": "a", "refresh_token": "new", "expires_in": 600 }),
+        ),
+        (200, json!({ "access_token": "access", "expires_in": 600 })),
+        (200, json!({ "status": 1, "account": { "userNo": "user" } })),
+        ok(Value::Null),
+        ok(json!({ "item": [{ "homeId": "home", "currentHomeYn": "Y" }] })),
+    ]);
+    host.hold = true;
+    host.bridge.command(
+        4,
+        Command::Complete {
+            url: "https://kr.m.lgaccount.com/login/iabClose?code=abc".into(),
+        },
+        host.now,
+    );
+    host.settle();
+    assert!(host.replies.is_empty());
+    let saved = host.credentials.last().unwrap().as_ref().unwrap();
+    assert_eq!(
+        (saved.country.as_str(), saved.refresh.as_str()),
+        ("KR", "new")
+    );
+    // Signed in at LG, but not used until the credentials are stored.
+    assert!(!host.bridge.account().logged_in);
+    assert!(host.bridge.account().busy);
+    let id = host.held_credentials.remove(0);
+    host.bridge.credentials_stored(id, Ok(()), host.now);
+    host.settle();
+    let out = host.take();
+    assert!(account_reply(&out, 4).is_ok());
+    let status = host.bridge.account();
+    assert!(status.logged_in && status.stored && !status.busy);
+    assert_eq!(status.country.as_deref(), Some("KR"));
+    assert_eq!(
+        host.bridge.client().unwrap().account_identity(),
+        Some("user")
+    );
+}
+
+#[test]
+fn logout_cancels_what_was_admitted_before_it_and_deletes_the_credentials() {
+    let mut host = Host::new(None, sign_in());
+    assert!(host.bridge.account().logged_in);
+    let epoch = host.bridge.epoch();
+    // A login in progress and a refresh waiting behind it.
+    host.bridge.command(
+        1,
+        Command::Login {
+            country: "KR".into(),
+        },
+        host.now,
+    );
+    host.bridge.command(2, Command::Refresh, host.now);
+    host.bridge.command(3, Command::Logout, host.now);
+    assert!(!host.bridge.account().logged_in);
+    // The login's request was already asked for: its answer changes nothing.
+    host.replies.push_back(ok(Value::Null));
+    host.settle();
+    let out = host.take();
+    for request in [1, 2] {
+        assert!(
+            matches!(
+                account_reply(&out, request),
+                Err(rusthinq_cloud::account::Error::Cancelled)
+            ),
+            "{out:?}"
+        );
+    }
+    assert!(account_reply(&out, 3).is_ok());
+    assert!(matches!(host.credentials.last(), Some(None)));
+    assert_eq!(host.bridge.epoch(), epoch + 1);
+    let status = host.bridge.account();
+    assert!(!status.logged_in && !status.stored);
+    // Nothing is left to sign in with, or to complete.
+    host.bridge.command(4, Command::Refresh, host.now);
+    host.settle();
+    let out = host.take();
+    assert!(matches!(
+        account_reply(&out, 4),
+        Err(rusthinq_cloud::account::Error::Unavailable)
+    ));
+}
+
+#[test]
+fn a_renewal_lg_refuses_stops_using_the_account_but_keeps_its_credentials() {
+    let mut host = Host::new(None, sign_in());
+    assert!(host.bridge.account().logged_in);
+    // Renewed a minute before the token's ten minutes end.
+    host.replies.push_back((401, json!({})));
+    host.advance(Duration::from_secs(539));
+    assert!(host.replies.len() == 1);
+    host.advance(Duration::from_secs(1));
+    assert!(host.replies.is_empty());
+    let status = host.bridge.account();
+    // Not the whole status in the message: it names the account.
+    assert!(!status.logged_in);
+    assert!(status.stored);
+    assert!(status.error.unwrap().contains("Authentication"));
+    assert!(host.out.iter().any(|o| matches!(
+        o,
+        Output::Log { message, .. } if message == "cloud account failed"
+    )));
 }

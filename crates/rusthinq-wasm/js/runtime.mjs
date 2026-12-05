@@ -14,15 +14,16 @@
 //
 // With `lg`, the LG bridge runs too (`cloud.mjs` answers what it asks of the host):
 //
-//   lg: { country: 'KR', load, savePairings, saveCredentials }
+//   lg: { load, savePairings, saveCredentials }
 //
 // `load()` returns `{pairings, credentials}` as last saved (either may be null);
 // `savePairings(bytes)` must replace them atomically and resolve once durable;
-// `saveCredentials(credentials)` stores `{country, refresh}`, or deletes them for null. Both
-// hold LG account secrets and device keys: keep them private. Then `host.lg(command, fields)`
-// manages it (`sign_in_url`, `sign_in`, `logout`, `pair`, `adopt`, `enable`, `unpair`, as
-// rusthinq-wasm's `lg_command`), `host.lgStatus()` reports it, and `onEvent` gets
-// `lg_status`, `lg_account`, `lg_inventory` and `lg_log` events.
+// `saveCredentials(credentials)` stores `{country, refresh}`, or deletes them for null, the
+// same way: a sign-in is used only once its credentials are stored. Both hold LG account
+// secrets and device keys: keep them private. Then `host.lg(command, fields)` manages it
+// (`login {country}` → `{url}`, `complete {url}`, `refresh`, `logout`, `pair`, `adopt`,
+// `enable`, `unpair`, as rusthinq-wasm's `lg_command`), `host.lgStatus()` reports it, and
+// `onEvent` gets `lg_status`, `lg_account`, `lg_inventory` and `lg_log` events.
 import crypto from 'node:crypto';
 import { ApplianceBroker, systemClock } from './broker.mjs';
 import { LgSockets, answer as lgAnswer } from './cloud.mjs';
@@ -72,7 +73,6 @@ export class RuntimeHost {
       host.#handle(host.#call('lg_open', {
         // A new client ID each start, as the daemon's.
         client_id: crypto.randomBytes(32).toString('hex'),
-        country: options.lg.country,
         pairings_b64: pairings == null ? null : base64(pairings),
         credentials,
       }));
@@ -290,11 +290,12 @@ export class RuntimeHost {
         .then(() => this.#options.lg.savePairings(bytes))
         .then(() => null, (error) => String(error?.message ?? error ?? 'save failed'))
         .then((error) => this.#background(() => this.#handle(this.#call('lg_stored', { id, error }))));
-    } else if (item.lg_credentials !== undefined) {
-      const credentials = item.lg_credentials;
+    } else if (item.lg_credentials) {
+      const { id, credentials } = item.lg_credentials;
       this.#lgSaving = this.#lgSaving
         .then(() => this.#options.lg.saveCredentials(credentials))
-        .catch((error) => this.#options.onDiagnostic(`LG credentials not saved: ${error?.message ?? error}`));
+        .then(() => null, (error) => String(error?.message ?? error ?? 'save failed'))
+        .then((error) => this.#background(() => this.#handle(this.#call('lg_credentials_stored', { id, error }))));
     } else if (item.lg_connect) {
       this.#lgSockets.open(item.lg_connect);
     } else if (item.lg_write) {
