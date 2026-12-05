@@ -1,15 +1,18 @@
-//! LG pairing material: the core's, checked here with OpenSSL. Key generation, the CSR and the
-//! OTP encryption the core's pairing flow asks for are done here too; no subprocesses.
+//! LG pairing material: the core's, checked here with OpenSSL. Keys, signatures and the OTP
+//! encryption the core's flows ask for are made here too; the certificate requests are the
+//! core's. No subprocesses.
 use crate::cloud::Error;
 use base64::Engine;
 use openssl::{
     ec::{EcGroup, EcKey},
+    hash::MessageDigest,
     nid::Nid,
     pkey::{PKey, Private},
-    rsa::Padding,
-    x509::{X509, X509NameBuilder, X509Req},
+    rsa::{Padding, Rsa},
+    sign::Signer,
+    x509::X509,
 };
-use rusthinq_cloud::effects::KeyPair;
+use rusthinq_cloud::effects::{Key, KeyKind};
 pub use rusthinq_cloud::pairing::{Check, Material, service, topic};
 
 fn certificates(value: &str) -> Result<Vec<X509>, Error> {
@@ -114,35 +117,30 @@ pub(crate) fn encrypt(key: &str, plain: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(ciphertext)
 }
 /// A P-256 key and its CSR for `CN=*.clip.com, O=LGE, C=KR`.
-pub(crate) fn generate() -> Result<KeyPair, Error> {
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).map_err(|_| Error::Crypto)?;
-    let private: PKey<Private> =
-        PKey::from_ec_key(EcKey::generate(&group).map_err(|_| Error::Crypto)?)
-            .map_err(|_| Error::Crypto)?;
-    let public = String::from_utf8(private.public_key_to_pem().map_err(|_| Error::Crypto)?)
-        .map_err(|_| Error::Crypto)?;
-    let mut name = X509NameBuilder::new().map_err(|_| Error::Crypto)?;
-    for (k, v) in [("CN", "*.clip.com"), ("O", "LGE"), ("C", "KR")] {
-        name.append_entry_by_text(k, v).map_err(|_| Error::Crypto)?;
+pub(crate) fn key(kind: KeyKind) -> Result<Key, Error> {
+    let private: PKey<Private> = match kind {
+        KeyKind::P256 => {
+            let group =
+                EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).map_err(|_| Error::Crypto)?;
+            PKey::from_ec_key(EcKey::generate(&group).map_err(|_| Error::Crypto)?)
+        }
+        KeyKind::Rsa2048 => PKey::from_rsa(Rsa::generate(2048).map_err(|_| Error::Crypto)?),
     }
-    let mut csr = X509Req::builder().map_err(|_| Error::Crypto)?;
-    csr.set_subject_name(&name.build())
-        .map_err(|_| Error::Crypto)?;
-    csr.set_pubkey(&private).map_err(|_| Error::Crypto)?;
-    csr.sign(&private, openssl::hash::MessageDigest::sha256())
-        .map_err(|_| Error::Crypto)?;
-    let csr = String::from_utf8(csr.build().to_pem().map_err(|_| Error::Crypto)?)
-        .map_err(|_| Error::Crypto)?;
-    Ok(KeyPair {
+    .map_err(|_| Error::Crypto)?;
+    Ok(Key {
         private: String::from_utf8(
             private
                 .private_key_to_pem_pkcs8()
                 .map_err(|_| Error::Crypto)?,
         )
         .map_err(|_| Error::Crypto)?,
-        public,
-        csr,
+        public: private.public_key_to_der().map_err(|_| Error::Crypto)?,
     })
+}
+pub(crate) fn sign(private: &str, data: &[u8]) -> Result<Vec<u8>, Error> {
+    let key = PKey::private_key_from_pem(private.as_bytes()).map_err(|_| Error::Crypto)?;
+    let mut signer = Signer::new(MessageDigest::sha256(), &key).map_err(|_| Error::Crypto)?;
+    signer.sign_oneshot_to_vec(data).map_err(|_| Error::Crypto)
 }
 
 #[cfg(test)]
@@ -192,7 +190,7 @@ mod tests {
             &openssl::sha::sha256(crypto.public.as_bytes())
         );
         assert_eq!(&second[8..], &openssl::sha::sha256(b"device"));
-        let csr = X509Req::from_pem(crypto.csr.as_bytes()).unwrap();
+        let csr = openssl::x509::X509Req::from_pem(crypto.csr.as_bytes()).unwrap();
         let public = PKey::public_key_from_pem(crypto.public.as_bytes()).unwrap();
         assert!(csr.verify(&public).unwrap());
         assert!(public.public_eq(&PKey::private_key_from_pem(crypto.private.as_bytes()).unwrap()));

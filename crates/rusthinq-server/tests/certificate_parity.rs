@@ -374,3 +374,60 @@ fn a_signature_made_for_tbs_verifies() {
     far.unix_s = u64::MAX;
     assert_eq!(authority("ca.example", &public, far), Err(Error::Encoding));
 }
+
+/// The bridge's certificate requests (rusthinq-cloud): the bytes OpenSSL makes of the same
+/// subject and key, and a request OpenSSL verifies.
+#[test]
+fn bridge_requests() {
+    use rusthinq_certificates::{request_info, request_pem};
+    let ca = der(&Authority::generate("rusthinq.lan", 2048).unwrap());
+    let issue = Issue {
+        serial: [1; 16],
+        unix_s: 1_800_000_000,
+    };
+    for (key, subject) in [
+        (ec(), &[("CN", "*.clip.com"), ("O", "LGE"), ("C", "KR")][..]),
+        (rsa(), &[("CN", "AWS IoT Certificate"), ("O", "Amazon")][..]),
+    ] {
+        let mut name = X509NameBuilder::new().unwrap();
+        for (kind, value) in subject {
+            name.append_entry_by_text(kind, value).unwrap();
+        }
+        let mut reference = X509Req::builder().unwrap();
+        reference.set_subject_name(&name.build()).unwrap();
+        reference.set_pubkey(&key).unwrap();
+        reference.sign(&key, MessageDigest::sha256()).unwrap();
+        let reference = reference.build();
+        let parsed = client(
+            &ca,
+            &String::from_utf8(reference.to_pem().unwrap()).unwrap(),
+            issue,
+        )
+        .unwrap();
+        let info = request_info(subject, &key.public_key_to_der().unwrap()).unwrap();
+        assert_eq!(info, parsed.info);
+        // With OpenSSL's own signature, the whole request is OpenSSL's.
+        let joined = request_pem(&info, &parsed.signature).unwrap();
+        assert_eq!(
+            X509Req::from_pem(joined.as_bytes())
+                .unwrap()
+                .to_der()
+                .unwrap(),
+            reference.to_der().unwrap()
+        );
+        assert_eq!(
+            joined,
+            String::from_utf8(reference.to_pem().unwrap()).unwrap()
+        );
+        assert_eq!(
+            rusthinq_certificates::public_pem(&key.public_key_to_der().unwrap()).unwrap(),
+            String::from_utf8(key.public_key_to_pem().unwrap()).unwrap()
+        );
+        // Signed by the host, it verifies.
+        let mut signer = Sign::new(MessageDigest::sha256(), &key).unwrap();
+        let signature = signer.sign_oneshot_to_vec(&info).unwrap();
+        let made = X509Req::from_pem(request_pem(&info, &signature).unwrap().as_bytes()).unwrap();
+        assert!(made.verify(&made.public_key().unwrap()).unwrap());
+    }
+    assert!(request_info(&[("OU", "x")], &ec().public_key_to_der().unwrap()).is_err());
+}

@@ -195,7 +195,12 @@ async fn prepare(io: &Io, id: &str, otp: &str, key: &str) -> Result<Crypto, Erro
     {
         return Err(Error::InvalidInput);
     }
-    let pair = io.generate().await?;
+    let pair = io
+        .generate(
+            crate::effects::KeyKind::P256,
+            &[("CN", "*.clip.com"), ("O", "LGE"), ("C", "KR")],
+        )
+        .await?;
     let nonce = io.random(8).await?;
     let mut plain = nonce.clone();
     plain.extend_from_slice(otp.as_bytes());

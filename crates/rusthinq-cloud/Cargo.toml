@@ -6,6 +6,7 @@ license.workspace = true
 description = "Sans-IO LG cloud sessions for the bridge: the ThinQ2 MQTT and ThinQ1 RTI state machines"
 
 [dependencies]
+rusthinq-certificates = { path = "../rusthinq-certificates" }
 rusthinq-protocol = { path = "../rusthinq-protocol" }
 serde_json.workspace = true
 base64 = "0.23"

@@ -212,6 +212,78 @@ pub fn assemble(tbs: &[u8], signature: &[u8]) -> Result<Vec<u8>, Error> {
     .map_err(encoding)
 }
 
+/// The part of a certificate request its key signs (CertificationRequestInfo, DER), for the
+/// key `spki` and a subject of `(type, value)` attributes in order, each its own RDN, as
+/// OpenSSL appends them: `[("CN", "*.clip.com"), ("O", "LGE"), ("C", "KR")]`. `CN` and `O` are
+/// UTF8String, `C` PrintableString, as OpenSSL's default string mask makes them.
+pub fn request_info(subject: &[(&str, &str)], spki: &[u8]) -> Result<Vec<u8>, Error> {
+    use x509_cert::{
+        attr::AttributeTypeAndValue,
+        der::asn1::{PrintableStringRef, SetOfVec, Utf8StringRef},
+        name::RelativeDistinguishedName,
+        request::{CertReqInfo, Version as RequestVersion},
+    };
+    const CN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
+    const O: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.10");
+    const C: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.6");
+    let encoding = |_| Error::Encoding;
+    let mut rdns = Vec::new();
+    for (kind, value) in subject {
+        if value.is_empty() || value.len() > MAX_NAME {
+            return Err(Error::Name);
+        }
+        let (oid, value) = match *kind {
+            "CN" => (
+                CN,
+                Any::from(Utf8StringRef::new(value).map_err(|_| Error::Name)?),
+            ),
+            "O" => (
+                O,
+                Any::from(Utf8StringRef::new(value).map_err(|_| Error::Name)?),
+            ),
+            "C" if value.len() == 2 => (
+                C,
+                Any::from(PrintableStringRef::new(value).map_err(|_| Error::Name)?),
+            ),
+            _ => return Err(Error::Name),
+        };
+        let attribute = AttributeTypeAndValue { oid, value };
+        let set = SetOfVec::try_from(vec![attribute]).map_err(encoding)?;
+        rdns.push(RelativeDistinguishedName::from(set));
+    }
+    CertReqInfo {
+        version: RequestVersion::V1,
+        subject: x509_cert::name::RdnSequence(rdns),
+        public_key: key(spki)?,
+        attributes: Default::default(),
+    }
+    .to_der()
+    .map_err(encoding)
+}
+/// The PEM certificate request of an `info` from [`request_info`] and its key's SHA-256
+/// signature (RSA PKCS#1 v1.5, or ECDSA in DER).
+pub fn request_pem(info: &[u8], signature: &[u8]) -> Result<String, Error> {
+    use x509_cert::der::{EncodePem, pem::LineEnding};
+    let encoding = |_| Error::Encoding;
+    let info = x509_cert::request::CertReqInfo::from_der(info).map_err(encoding)?;
+    let algorithm = signature_algorithm(&info.public_key)?;
+    CertReq {
+        info,
+        algorithm,
+        signature: BitString::from_bytes(signature).map_err(encoding)?,
+    }
+    .to_pem(LineEnding::LF)
+    .map_err(encoding)
+}
+
+/// A public key (SubjectPublicKeyInfo, DER) as PEM, as OpenSSL writes it.
+pub fn public_pem(spki: &[u8]) -> Result<String, Error> {
+    use x509_cert::der::{EncodePem, pem::LineEnding};
+    key(spki)?
+        .to_pem(LineEnding::LF)
+        .map_err(|_| Error::Encoding)
+}
+
 struct Extensions<'a> {
     subject: &'a Name,
     list: Vec<Extension>,

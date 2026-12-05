@@ -462,6 +462,19 @@ async fn api(
     }
     raw.get("result").cloned().ok_or(Error::InvalidResponse)
 }
+/// The account observer's key and certificate request (RSA 2048, `CN=AWS IoT Certificate,
+/// O=Amazon`), for [`Client::notification_subscription`]: `(private key PEM, request PEM)`.
+pub fn observer_identity() -> Task<Result<(String, String), Error>> {
+    Task::new(|io| async move {
+        let pair = io
+            .generate(
+                crate::effects::KeyKind::Rsa2048,
+                &[("CN", "AWS IoT Certificate"), ("O", "Amazon")],
+            )
+            .await?;
+        Ok((pair.private, pair.csr))
+    })
+}
 impl Client {
     /// `client_id` is 64 random hex digits, the app installation's identity.
     pub fn new(country: &str, client_id: &str) -> Result<Self, Error> {

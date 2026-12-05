@@ -123,7 +123,8 @@ impl Host {
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or_default(),
             },
-            Effect::Generate => Answer::Generated(crate::pairing::generate()),
+            Effect::Key(kind) => Answer::Key(crate::pairing::key(kind)),
+            Effect::Sign { private, data } => Answer::Signed(crate::pairing::sign(&private, &data)),
             Effect::Encrypt { key, plain } => {
                 Answer::Encrypted(crate::pairing::encrypt(&key, &plain))
             }

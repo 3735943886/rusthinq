@@ -36,8 +36,8 @@
 //!   - `authenticate {refresh}` → `{}`, with a stored refresh token.
 //!   - `list_devices` → `{devices}`; `remove_device {device}` → `{}`.
 //!   - `certificate_otp` → `{otp, key}`.
-//!   - `notification_subscription {private_key, csr, route?}` → `{client_id, filters,
-//!     material}`: an RSA key and CSR for `CN=AWS IoT Certificate, O=Amazon` from the host.
+//!   - `observer_identity` → `{private_key, csr}` for `notification_subscription
+//!     {private_key, csr, route?}` → `{client_id, filters, material}`.
 //!   - `prepare_pairing {device, route?}` → `{prepared}`, then `finish_pairing {device,
 //!     prepared}` → `{material}`. `device` is `{id, alias, model, device_type, platform,
 //!     ciphertext?}`. Record the intent before `finish_pairing`: its outcome can be unknown.
@@ -50,8 +50,10 @@
 //!     `authorization`.
 //!   - `{sleep: ms}` → `{slept: true}`; `{random: n}` → `{random}` (cryptographic);
 //!     `{now: true}` → `{now: {clock_ms, unix_ms}}`.
-//!   - `{generate: true}` → `{generated: {private, public, csr}}` or `{error}`: P-256, PKCS#8,
-//!     SPKI and a SHA-256 CSR for `CN=*.clip.com, O=LGE, C=KR`.
+//!   - `{key: "p256" | "rsa2048"}` → `{key: {private, public}}` or `{error}`: a new key as
+//!     PKCS#8 PEM and its public key (SubjectPublicKeyInfo DER, base64).
+//!   - `{sign: {private, data}}` → `{signed}` or `{error}`: a SHA-256 signature of `data` with
+//!     that key, ECDSA in DER or RSA PKCS#1 v1.5. Certificate requests are built here.
 //!   - `{encrypt: {key, plain}}` → `{encrypted}` or `{error}`: RSA PKCS#1 v1.5 with LG's key.
 //!   - `{verify: {material, current}}` or `{verify: {certificates}}` → `{verified: true}` or
 //!     `{error}`; see `rusthinq_cloud::pairing::Check`.
@@ -90,7 +92,7 @@ use rusthinq_cloud::{
     account::{self, Renewal},
     api::{self, Client, Method, NewDevice, PreparedPairing, Response},
     bridge::{self, Change, Downlink, Local, Platform, Reconnect, Registration, Registry},
-    effects::{Answer, Effect, KeyPair, Step, Task},
+    effects::{Answer, Effect, Key, KeyKind, Step, Task},
     notifications::{self, Observer},
     pairing::Check,
     session::{self, Identity, MqttConfig, RtiUplink, Thinq1, Thinq2, Trace},
@@ -121,7 +123,8 @@ enum Kind {
     Sleep,
     Random,
     Now,
-    Generate,
+    Key,
+    Sign,
     Encrypt,
     Verify,
 }
@@ -623,6 +626,10 @@ fn flow(cloud: &mut Cloud, request: &Map<String, Value>) -> Result<Value, Failur
             client.remove_device(string(request, "device")?.to_owned()),
             |()| json!({}),
         ),
+        "observer_identity" => finished(
+            api::observer_identity(),
+            |(private_key, csr)| json!({ "private_key": private_key, "csr": csr }),
+        ),
         "certificate_otp" => finished(
             client.certificate_otp(),
             |(otp, key)| json!({ "otp": otp, "key": key }),
@@ -758,7 +765,14 @@ fn effect_json(effect: Effect) -> (Kind, Value) {
         Effect::Sleep(duration) => (Kind::Sleep, json!({ "sleep": millis(duration) })),
         Effect::Random(count) => (Kind::Random, json!({ "random": count })),
         Effect::Now => (Kind::Now, json!({ "now": true })),
-        Effect::Generate => (Kind::Generate, json!({ "generate": true })),
+        Effect::Key(kind) => (
+            Kind::Key,
+            json!({ "key": match kind { KeyKind::P256 => "p256", KeyKind::Rsa2048 => "rsa2048" } }),
+        ),
+        Effect::Sign { private, data } => (
+            Kind::Sign,
+            json!({ "sign": { "private": private, "data": STANDARD.encode(data) } }),
+        ),
         Effect::Encrypt { key, plain } => (
             Kind::Encrypt,
             json!({ "encrypt": { "key": key, "plain": STANDARD.encode(plain) } }),
@@ -805,19 +819,22 @@ fn parse_answer(kind: Kind, answer: &Map<String, Value>) -> Result<Answer, Failu
                 unix_ms: unsigned(now, "unix_ms")?,
             }
         }
-        Kind::Generate => Answer::Generated(match error {
+        Kind::Key => Answer::Key(match error {
             Some(error) => Err(error),
             None => {
-                let pair = answer
-                    .get("generated")
+                let key = answer
+                    .get("key")
                     .and_then(Value::as_object)
-                    .ok_or_else(|| invalid("`generated` must be an object"))?;
-                Ok(KeyPair {
-                    private: string(pair, "private")?.to_owned(),
-                    public: string(pair, "public")?.to_owned(),
-                    csr: string(pair, "csr")?.to_owned(),
+                    .ok_or_else(|| invalid("`key` must be an object"))?;
+                Ok(Key {
+                    private: string(key, "private")?.to_owned(),
+                    public: bytes(key, "public")?,
                 })
             }
+        }),
+        Kind::Sign => Answer::Signed(match error {
+            Some(error) => Err(error),
+            None => Ok(base64("signed")?),
         }),
         Kind::Encrypt => Answer::Encrypted(match error {
             Some(error) => Err(error),
