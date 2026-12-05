@@ -2,7 +2,7 @@
 //! checks are the host's ([`crate::effects::Effect`]); what is encrypted, sent and kept is here.
 use crate::{
     api::{self, Error, Headers, Method, Request, append, endpoint},
-    effects::Io,
+    effects::{Io, Level},
 };
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -363,12 +363,17 @@ pub(crate) async fn request_certificate(
     )
     .await?;
     // Only `message` and `provisioning` are used; the rest would show topics the bridge never reads.
-    tracing::info!(
-        device = id,
-        publication = %result["publication"],
-        subscription = %result["subscription"],
-        "LG issued a device certificate"
-    );
+    let fields = json!({
+        "publication": result["publication"],
+        "subscription": result["subscription"],
+    });
+    io.log(
+        Level::Info,
+        Some(id),
+        "LG issued a device certificate",
+        fields,
+    )
+    .await;
     let material = Material::ThinQ2 {
         country,
         api_server: api.into(),

@@ -9,11 +9,20 @@ fn call(engine: &mut Engine, request: Value) -> Value {
 fn reply(status: u16, body: Value) -> Value {
     json!({ "response": { "status": status, "body": STANDARD.encode(body.to_string()) } })
 }
-/// Run a flow to its end, answering each HTTP request with the next reply.
-fn run(engine: &mut Engine, start: Value, replies: &mut Vec<Value>) -> (Value, Vec<Value>) {
+/// Run a flow to its end, answering each HTTP request with the next reply. Its log lines are
+/// left in `logs`.
+fn run_logged(
+    engine: &mut Engine,
+    start: Value,
+    replies: &mut Vec<Value>,
+    logs: &mut Vec<Value>,
+) -> (Value, Vec<Value>) {
     let mut sent = Vec::new();
     let mut response = call(engine, start.clone());
     loop {
+        if let Some(lines) = response["logs"].as_array() {
+            logs.extend(lines.iter().cloned());
+        }
         if let Some(done) = response.get("done") {
             return (done.clone(), sent);
         }
@@ -35,6 +44,9 @@ fn run(engine: &mut Engine, start: Value, replies: &mut Vec<Value>) -> (Value, V
             json!({ "op": "cloud_resume", "task": start["task"], "answer": answer }),
         );
     }
+}
+fn run(engine: &mut Engine, start: Value, replies: &mut Vec<Value>) -> (Value, Vec<Value>) {
+    run_logged(engine, start, replies, &mut Vec::new())
 }
 fn ok(result: Value) -> Value {
     reply(200, json!({ "resultCode": "0000", "result": result }))
@@ -93,6 +105,23 @@ fn a_host_signs_in_and_lists_devices_by_answering_effects() {
         json!({ "op": "cloud_renewal", "client": "a", "now_ms": 0, "failed": "authentication" }),
     );
     assert_eq!(next["next_ms"], 300_000);
+
+    // A flow's log lines come back with its step, for the host to write.
+    let mut replies = vec![reply(400, json!({ "resultCode": "0101" }))];
+    let mut logs = Vec::new();
+    let (done, _) = run_logged(
+        &mut engine,
+        json!({ "op": "cloud_flow", "task": "t", "client": "a", "flow": "remove_device", "device": "d" }),
+        &mut replies,
+        &mut logs,
+    );
+    assert_eq!(done, json!({ "ok": {} }));
+    assert_eq!(
+        logs,
+        [
+            json!({ "level": "info", "device": "d", "message": "LG registration already absent", "fields": {} })
+        ]
+    );
 }
 
 #[test]

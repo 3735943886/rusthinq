@@ -283,15 +283,7 @@ impl Lg {
                 Output::Inventory(devices) => out.push(
                     json!({ "event": { "type": "lg_inventory", "devices": devices } }),
                 ),
-                Output::Log {
-                    level,
-                    device,
-                    message,
-                    fields,
-                } => out.push(json!({ "event": {
-                    "type": "lg_log", "level": level, "device": device,
-                    "message": message, "fields": fields,
-                }})),
+                Output::Log(log) => out.push(json!({ "event": log_event(&log) })),
             }
         }
         steps
@@ -469,4 +461,11 @@ impl Lg {
         self.bridge.command(id, command, now);
         Ok(())
     }
+}
+
+/// An `lg_log` event: a log line of the bridge's, for the host to write.
+pub(crate) fn log_event(log: &rusthinq_cloud::effects::Log) -> Value {
+    let mut event = json!(log);
+    event["type"] = json!("lg_log");
+    event
 }

@@ -43,6 +43,9 @@ pub enum Effect {
     Verify(Check),
     /// What only the embedding [`Bridge`](crate::link::Bridge) knows; it answers this itself.
     Link(crate::link::Query),
+    /// Write a log line, then answer [`Answer::Logged`]. The core decides what is logged and at
+    /// which level; the host only writes it, so every host logs the same lines.
+    Log(Log),
 }
 /// The host's answer to an [`Effect`], of the same kind.
 #[derive(Debug)]
@@ -56,6 +59,22 @@ pub enum Answer {
     Encrypted(Result<Vec<u8>, Error>),
     Verified(Result<(), Error>),
     Link(crate::link::Reply),
+    Logged,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Debug,
+    Info,
+    Warn,
+}
+/// A log line of the core's: `fields` (a JSON object) carry the values that decide it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Log {
+    pub level: Level,
+    pub device: Option<String>,
+    pub message: String,
+    pub fields: serde_json::Value,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyKind {
@@ -183,6 +202,21 @@ impl Io {
             Answer::Encrypted(result) => result,
             _ => Err(Error::Crypto),
         }
+    }
+    pub(crate) async fn log(
+        &self,
+        level: Level,
+        device: Option<&str>,
+        message: &str,
+        fields: serde_json::Value,
+    ) {
+        let log = Log {
+            level,
+            device: device.map(str::to_owned),
+            message: message.into(),
+            fields,
+        };
+        self.effect(Effect::Log(log)).await;
     }
     pub(crate) async fn verify(&self, check: Check) -> Result<(), Error> {
         match self.effect(Effect::Verify(check)).await {

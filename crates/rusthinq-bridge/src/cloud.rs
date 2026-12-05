@@ -8,7 +8,7 @@ use reqwest::{
 pub use rusthinq_cloud::api::{Error, Gateway, LIMIT, PreparedPairing, Token};
 use rusthinq_cloud::{
     api::{self as core, IOT_BASE_URL, Method, Request, Response, refusal_body, result_code},
-    effects::{Answer, Effect, Step, Task},
+    effects::{Answer, Effect, Level, Step, Task},
 };
 use serde_json::Value;
 use std::time::{Duration, SystemTime};
@@ -131,6 +131,10 @@ impl Host {
             Effect::Verify(check) => Answer::Verified(crate::pairing::verify(&check)),
             // Only the link's own flows ask it; it answers them itself.
             Effect::Link(_) => Answer::Link(rusthinq_cloud::link::Reply::Done),
+            Effect::Log(line) => {
+                log(&line);
+                Answer::Logged
+            }
         }
     }
     /// A failed status wins over a failure reading its body.
@@ -407,6 +411,17 @@ impl crate::devices::Deregistration for CloudDeregistration {
                 .await
                 .map_err(std::io::Error::other)
         })
+    }
+}
+
+/// Writes a log line of the core's, at the level it chose.
+pub fn log(line: &rusthinq_cloud::effects::Log) {
+    let device = line.device.as_deref().unwrap_or("");
+    let (message, fields) = (&line.message, &line.fields);
+    match line.level {
+        Level::Debug => tracing::debug!(device, %fields, "{message}"),
+        Level::Info => tracing::info!(device, %fields, "{message}"),
+        Level::Warn => tracing::warn!(device, %fields, "{message}"),
     }
 }
 

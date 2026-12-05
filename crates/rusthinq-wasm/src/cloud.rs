@@ -27,7 +27,9 @@
 //!   `cloud_client_status {client, now_ms}` → `{country, account, household, authenticated,
 //!   expires_ms}`; `cloud_logout {client}` → `{}`.
 //! - `cloud_flow {task, client, flow, ...}` starts a flow → `{effect}` or `{done}`; then
-//!   `cloud_resume {task, answer}` until `{done}`. `done` is `{ok}` or `{error}`. Flows that
+//!   `cloud_resume {task, answer}` until `{done}`. `done` is `{ok}` or `{error}`. Either may
+//!   carry `logs`, `[{level, device, message, fields}]`: lines the flow wrote, for the host to
+//!   log at that level (`debug`, `info` or `warn`). Flows that
 //!   sign in (`sign_in_url`, `complete`, `authenticate`) update the client when they finish; run
 //!   one of those at a time per client.
 //!   - `sign_in_url` → `{url}`. Open it; LG redirects to its callback, whose URL
@@ -724,36 +726,47 @@ fn step(
     cloud: &mut Cloud,
     id: &str,
     mut pending: Pending,
-    answer: Option<Answer>,
+    mut answer: Option<Answer>,
 ) -> Result<Value, Failure> {
-    match pending.task.resume(answer) {
-        // Only the link's own flows ask it; nothing here does.
-        Step::Effect(Effect::Link(_)) => step(
-            cloud,
-            id,
-            pending,
-            Some(Answer::Link(rusthinq_cloud::link::Reply::Done)),
-        ),
-        Step::Effect(effect) => {
-            let (kind, value) = effect_json(effect);
-            pending.waiting = kind;
-            cloud.tasks.insert(id.to_owned(), pending);
-            Ok(json!({ "effect": value }))
+    let mut logs = Vec::new();
+    let reply = |mut value: Value, logs: Vec<rusthinq_cloud::effects::Log>| {
+        if !logs.is_empty() {
+            value["logs"] = json!(logs);
         }
-        Step::Done(done) => {
-            if let Some(client) = done.client {
-                cloud.clients.insert(pending.client, client);
+        Ok(value)
+    };
+    loop {
+        match pending.task.resume(answer.take()) {
+            // Only the link's own flows ask it; nothing here does.
+            Step::Effect(Effect::Link(_)) => {
+                answer = Some(Answer::Link(rusthinq_cloud::link::Reply::Done))
             }
-            if let Some(prepared) = done.prepared {
-                admit(&cloud.prepared, id)?;
-                cloud.prepared.insert(id.to_owned(), prepared);
+            Step::Effect(Effect::Log(log)) => {
+                logs.push(log);
+                answer = Some(Answer::Logged);
             }
-            Ok(json!({ "done": match done.result {
-                Ok(value) => json!({ "ok": value }),
-                Err(error) => json!({ "error": error }),
-            }}))
+            Step::Effect(effect) => {
+                let (kind, value) = effect_json(effect);
+                pending.waiting = kind;
+                cloud.tasks.insert(id.to_owned(), pending);
+                return reply(json!({ "effect": value }), logs);
+            }
+            Step::Done(done) => {
+                if let Some(client) = done.client {
+                    cloud.clients.insert(pending.client, client);
+                }
+                if let Some(prepared) = done.prepared {
+                    admit(&cloud.prepared, id)?;
+                    cloud.prepared.insert(id.to_owned(), prepared);
+                }
+                let result = match done.result {
+                    Ok(value) => json!({ "ok": value }),
+                    Err(error) => json!({ "error": error }),
+                };
+                return reply(json!({ "done": result }), logs);
+            }
+            Step::Stalled => return Err(failure("stalled", "the flow can make no progress")),
         }
-        Step::Stalled => Err(failure("stalled", "the flow can make no progress")),
     }
 }
 pub(crate) fn effect_json(effect: Effect) -> (Kind, Value) {
@@ -791,7 +804,8 @@ pub(crate) fn effect_json(effect: Effect) -> (Kind, Value) {
         Effect::Verify(Check::Certificates(pem)) => {
             (Kind::Verify, json!({ "verify": { "certificates": pem } }))
         }
-        Effect::Link(_) => (Kind::Verify, Value::Null),
+        // Answered without the host: `step` and the link.
+        Effect::Link(_) | Effect::Log(_) => (Kind::Verify, Value::Null),
     }
 }
 pub(crate) fn parse_answer(kind: Kind, answer: &Map<String, Value>) -> Result<Answer, Failure> {
