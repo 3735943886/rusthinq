@@ -4,15 +4,18 @@
 //!
 //! The ops (`mono_ms` and `unix_ms` as the runtime's; each answers like `runtime_step`):
 //!
-//! - `lg_open {client_id, country, pairings_b64?, credentials?: {country, refresh}}`: after
+//! - `lg_open {client_id, pairings_b64?, credentials?: {country, refresh}}`: after
 //!   `runtime_open`, with what `lg_store` and `lg_credentials` last saved. `client_id` is 64
 //!   random hex digits; a new one each start is fine, as the daemon does.
-//! - `lg_command {request, command, ...}`: `sign_in_url {country?}` → `{url}`, `sign_in
-//!   {callback}` → `{account}`, `logout`, `pair {device, alias, model?, device_type?,
-//!   thinq2?}`, `adopt {device, archive}`, `enable {device, enabled}`, `unpair {device}`; the
-//!   device's incarnation is the runtime's unless given. A `reply` ends it.
+//! - `lg_command {request, command, ...}`: the account as the daemon's: `login {country}` →
+//!   `{url}` (LG's sign-in page), `complete {url}` (the URL the sign-in ended on), `refresh`,
+//!   `logout` (at once: what was asked before it is cancelled); the devices: `pair {device,
+//!   alias, model?, device_type?, thinq2?}`, `adopt {device, archive}`, `enable {device,
+//!   enabled}`, `unpair {device}`, the device's incarnation the runtime's unless given. A
+//!   `reply` ends it.
 //! - `lg_answer {id, answer}`: an `lg_effect`'s answer, as `cloud_resume`'s.
-//! - `lg_stored {id, error?}`: after `lg_store`.
+//! - `lg_stored {id, error?}`: after `lg_store`; `lg_credentials_stored {id, error?}` after
+//!   `lg_credentials`.
 //! - `lg_socket {conn, event: connected | data | closed, b64?, error?, rejected?}`.
 //! - `lg_status` → `{account, devices}`.
 //!
@@ -20,7 +23,9 @@
 //!
 //! - `{lg_effect: {id, send | random | key | sign | encrypt | verify}}`: as `cloud_flow`'s.
 //! - `{lg_store: {id, b64}}`: replace the stored pairings atomically, then `lg_stored`.
-//! - `{lg_credentials: {country, refresh} | null}`: replace (or delete) the stored account.
+//! - `{lg_credentials: {id, credentials: {country, refresh} | null}}`: replace (or delete) the
+//!   stored account atomically, in the order asked, then `lg_credentials_stored`. A sign-in
+//!   is used only once its credentials are stored.
 //! - `{lg_connect: {conn, device, host, port, ca, certificate, key}}`: TCP and TLS 1.2+ to
 //!   `host`, verified against `ca` (the system roots when null) for the name `host`,
 //!   presenting `certificate` (a PEM chain) with `key` when given, within 10 s.
@@ -96,7 +101,6 @@ impl Lg {
         };
         let bridge = Bridge::new(
             string(request, "client_id")?,
-            string(request, "country")?,
             pairings.as_deref(),
             credentials,
             now,
@@ -187,9 +191,19 @@ impl Lg {
                 Output::Store { id, bytes } => {
                     out.push(json!({ "lg_store": { "id": id, "b64": B64.encode(bytes) } }))
                 }
-                Output::Credentials(credentials) => out.push(json!({
-                    "lg_credentials": credentials.map(|c| json!({ "country": c.country, "refresh": c.refresh })),
-                })),
+                Output::Credentials { id, credentials } => out.push(json!({ "lg_credentials": {
+                    "id": id,
+                    "credentials": credentials.map(|c| json!({ "country": c.country, "refresh": c.refresh })),
+                }})),
+                Output::AccountReply { request, result } => {
+                    let (error, result) = match result {
+                        Ok(value) => (Value::Null, value),
+                        Err(error) => (failure_json(&link::Failure::account(&error)), Value::Null),
+                    };
+                    out.push(json!({ "reply": {
+                        "request": request, "error": error, "result": result,
+                    }}));
+                }
                 Output::Connect {
                     conn,
                     device,
@@ -323,6 +337,19 @@ impl Lg {
         self.bridge.stored(id, result, now);
         Ok(())
     }
+    pub(crate) fn credentials_stored(
+        &mut self,
+        request: &Map<String, Value>,
+        now: link::Now,
+    ) -> Result<(), Failure> {
+        let id = unsigned(request, "id")?;
+        let result = match optional(request, "error")? {
+            None => Ok(()),
+            Some(error) => Err(error.to_owned()),
+        };
+        self.bridge.credentials_stored(id, result, now);
+        Ok(())
+    }
     pub(crate) fn socket(
         &mut self,
         request: &Map<String, Value>,
@@ -368,12 +395,13 @@ impl Lg {
             }
         };
         let command = match string(request, "command")? {
-            "sign_in_url" => Command::SignInUrl {
-                country: optional(request, "country")?.map(str::to_owned),
+            "login" => Command::Login {
+                country: string(request, "country")?.to_owned(),
             },
-            "sign_in" => Command::SignIn {
-                callback: string(request, "callback")?.to_owned(),
+            "complete" => Command::Complete {
+                url: string(request, "url")?.to_owned(),
             },
+            "refresh" => Command::Refresh,
             "logout" => Command::Logout,
             "pair" => {
                 let device = device()?;
@@ -433,7 +461,7 @@ impl Lg {
             }
             _ => {
                 return Err(invalid(
-                    "`command` is sign_in_url, sign_in, logout, pair, adopt, enable or unpair",
+                    "`command` is login, complete, refresh, logout, pair, adopt, enable or unpair",
                 ));
             }
         };

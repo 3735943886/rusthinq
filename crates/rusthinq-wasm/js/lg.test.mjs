@@ -151,7 +151,6 @@ test('a paired appliance is bridged to LG both ways and unpaired through the acc
     onEvent: (event) => events.push(event),
     settings: { grace_ms: 100 },
     lg: {
-      country: 'KR',
       load: () => ({ pairings: saved.pairings, credentials: saved.credentials }),
       savePairings: async (bytes) => { saved.pairings = bytes; saved.writes += 1; },
       saveCredentials: async (credentials) => { saved.credentials = credentials; },
@@ -206,8 +205,13 @@ test('a paired appliance is bridged to LG both ways and unpaired through the acc
   assert.deepEqual(host.lgStatus().devices, []);
   await waitFor(() => lg.sockets.at(-1).destroyed || lg.sockets.at(-1).readableEnded, 'LG connection closed');
 
-  await host.lg('logout');
+  // A callback from elsewhere is refused; logout deletes the credentials before it answers.
+  await assert.rejects(host.lg('complete', { url: 'https://evil.example/login/iabClose?code=x' }), { kind: 'invalid_input' });
+  assert.deepEqual(await host.lg('logout'), { ok: true });
   assert.equal(saved.credentials, null);
+  assert.deepEqual(host.lgStatus().account, {
+    loggedIn: false, account: null, stored: false, country: null, busy: false, error: null,
+  });
   await host.stop();
 });
 
