@@ -106,7 +106,8 @@ impl Host {
             mono: Duration::from_secs(1000),
             unix_ms: 1_577_836_800_000,
         };
-        let bridge = Bridge::new(&"c".repeat(64), pairings, credentials, now).unwrap();
+        let mut bridge = Bridge::new(&"c".repeat(64), pairings, credentials, now).unwrap();
+        bridge.tick(now);
         let mut host = Self {
             bridge,
             now,
@@ -535,6 +536,11 @@ fn signing_out_ends_the_bridge_and_refuses_operations() {
             Output::Reply { request: 2, result: Err(f) } if f.kind == "not_signed_in"
         )),
         "{out:?}"
+    );
+    // The device's status says why.
+    assert_eq!(
+        host.bridge.statuses()[0].error.as_deref(),
+        Some("cloud account is not logged in")
     );
     host.advance(Duration::from_secs(120));
     assert!(

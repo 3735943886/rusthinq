@@ -99,13 +99,14 @@ impl Lg {
             }),
             Some(_) => return Err(invalid("`credentials` is {country, refresh} or null")),
         };
-        let bridge = Bridge::new(
+        let mut bridge = Bridge::new(
             string(request, "client_id")?,
             pairings.as_deref(),
             credentials,
             now,
         )
         .map_err(|error| failure(error.kind, error.message))?;
+        bridge.tick(now);
         Ok(Self {
             bridge,
             kinds: HashMap::new(),

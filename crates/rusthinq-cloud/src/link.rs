@@ -503,6 +503,10 @@ pub struct Bridge {
     queue: VecDeque<(Requester, OpCommand)>,
     captured: BTreeMap<String, Registration>,
     storing: Option<(u64, pairings::Commit)>,
+    /// What each client operation in flight is, and on which device: for its log and status.
+    targets: BTreeMap<u64, (String, &'static str)>,
+    /// Failed operations on devices without a bridge, until one has its own status.
+    errors: BTreeMap<String, String>,
     reconcile_at: Duration,
     absent: BTreeSet<String>,
     next: u64,
@@ -574,6 +578,9 @@ async fn snapshot(io: &Io) -> Result<Pairings, Failure> {
         Reply::Pairings(pairings) => Ok(*pairings),
         _ => Err(Failure::stale()),
     }
+}
+fn not_signed_in() -> Failure {
+    Failure::new("not_signed_in", "cloud account is not logged in")
 }
 fn pairing_failure(error: pairings::Error) -> Failure {
     let kind = match error {
@@ -734,9 +741,10 @@ async fn adopt(
     Ok(json!({}))
 }
 /// The daemon's `Operation::Enable`.
+/// Disabling needs no account, as the daemon's.
 async fn enable(
     io: Io,
-    client: Client,
+    client: Option<Client>,
     device: String,
     incarnation: u64,
     enabled: bool,
@@ -752,6 +760,7 @@ async fn enable(
         .ok_or_else(Failure::stale)?;
     let material = record.material.ok_or_else(Failure::stale)?;
     if enabled {
+        let client = client.ok_or_else(not_signed_in)?;
         if client.account_identity() != Some(record.attempt.owner.account.as_str()) {
             return Err(Failure::stale());
         }
@@ -832,7 +841,8 @@ async fn reconcile(io: Io, client: Client, absent: BTreeSet<String>) -> Result<V
 
 impl Bridge {
     /// `client_id` is the LG client ID: 64 random hex digits (the daemon makes one per start).
-    /// `pairings` and `credentials` are what was stored; stored credentials sign in at once.
+    /// `pairings` and `credentials` are what was stored. Nothing starts before the first
+    /// [`Bridge::tick`] (or other input): stored credentials then sign in at once.
     pub fn new(
         client_id: &str,
         pairings: Option<&[u8]>,
@@ -881,6 +891,8 @@ impl Bridge {
             queue: VecDeque::new(),
             captured: BTreeMap::new(),
             storing: None,
+            targets: BTreeMap::new(),
+            errors: BTreeMap::new(),
             reconcile_at: now.mono,
             absent: BTreeSet::new(),
             next: 0,
@@ -888,7 +900,6 @@ impl Bridge {
             out: Vec::new(),
         };
         bridge.sync();
-        bridge.advance();
         Ok(bridge)
     }
     /// Test seam: an LG-compatible gateway instead of LG's own.
@@ -919,7 +930,9 @@ impl Bridge {
                     paired: record.material.is_some(),
                     enabled: record.enabled,
                     connected: link.is_some_and(|l| l.connected),
-                    error: link.and_then(|l| l.error.clone()),
+                    error: link
+                        .and_then(|l| l.error.clone())
+                        .or_else(|| self.errors.get(&record.attempt.owner.device).cloned()),
                 }
             })
             .collect()
@@ -1077,6 +1090,18 @@ impl Bridge {
             Err(Ok(_)) => return self.account_refused(request, account::Error::Busy),
             Err(Err(error)) => return self.account_refused(request, error),
         };
+        let target = match &operation {
+            OpCommand::Pair(pair) => Some((pair.device.clone(), "pair")),
+            OpCommand::Adopt { device, .. } => Some((device.clone(), "adopt")),
+            OpCommand::Enable {
+                device, enabled, ..
+            } => Some((device.clone(), if *enabled { "enable" } else { "disable" })),
+            OpCommand::Unpair { device, .. } => Some((device.clone(), "unpair")),
+            OpCommand::Reconcile => None,
+        };
+        if let Some(target) = target {
+            self.targets.insert(request, target);
+        }
         self.enqueue(Requester::Client(request), operation);
         self.advance();
     }
@@ -1302,7 +1327,15 @@ impl Bridge {
             .as_ref()
             .is_some_and(|job| job.saving.as_ref().is_none_or(|s| s.1.is_some()))
         {
-            self.account_task = None;
+            // What it asked and the host has not taken yet is never carried out.
+            if let Some(Running {
+                wait: Wait::External(id),
+                ..
+            }) = self.account_task.take()
+            {
+                self.out
+                    .retain(|output| !matches!(output, Output::Effect { id: i, .. } if *i == id));
+            }
             if let Some(request) = self.account_job.take().and_then(|job| job.request) {
                 self.account_refused(request, account::Error::Cancelled);
             }
@@ -1566,13 +1599,22 @@ impl Bridge {
             }
             None => return,
         };
-        let client = match self.signed_in() {
-            Some(client) => client.clone(),
+        let disabling = matches!(command, OpCommand::Enable { enabled: false, .. });
+        let (client, signed_in) = match self.signed_in() {
+            Some(client) => (client.clone(), true),
+            // Never signed in: the flow does not use it.
+            None if disabling => match self.fresh_client("KR") {
+                Ok(client) => (client, false),
+                Err(error) => {
+                    self.finish_operation(requester, Err(Failure::account(&error)));
+                    return self.start_operation();
+                }
+            },
             None => {
                 let failure = if matches!(command, OpCommand::Reconcile) {
                     Failure::stale()
                 } else {
-                    Failure::new("not_signed_in", "cloud account is not logged in")
+                    not_signed_in()
                 };
                 self.finish_operation(requester, Err(failure));
                 return self.start_operation();
@@ -1593,7 +1635,10 @@ impl Bridge {
                 device,
                 incarnation,
                 enabled,
-            } => Task::new(move |io| enable(io, client, device, incarnation, enabled)),
+            } => {
+                let client = signed_in.then_some(client);
+                Task::new(move |io| enable(io, client, device, incarnation, enabled))
+            }
             OpCommand::Unpair {
                 device,
                 incarnation,
@@ -1655,13 +1700,37 @@ impl Bridge {
             Requester::Client(request) | Requester::Deregister(request) => request,
             Requester::Reconcile => return,
         };
-        if let (Requester::Client(_), Err(error)) = (requester, &result) {
-            self.log(
-                Level::Warn,
-                None,
-                "bridge operation failed",
-                json!({ "kind": error.kind, "error": error.message }),
-            );
+        if let Requester::Client(request) = requester {
+            let (device, operation) = self
+                .targets
+                .remove(&request)
+                .map_or((None, ""), |(device, operation)| (Some(device), operation));
+            match &result {
+                Ok(_) => self.log(
+                    Level::Info,
+                    device.as_deref(),
+                    "bridge operation completed",
+                    json!({ "operation": operation }),
+                ),
+                Err(error) => {
+                    self.log(
+                        Level::Warn,
+                        device.as_deref(),
+                        "bridge operation failed",
+                        json!({ "operation": operation, "kind": error.kind, "error": error.message }),
+                    );
+                    // The device's status says why, as the daemon's did.
+                    if let Some(device) = device {
+                        match self.links.get_mut(&device) {
+                            Some(link) => link.error = Some(error.message.clone()),
+                            None => {
+                                self.errors.insert(device.clone(), error.message.clone());
+                            }
+                        }
+                        self.out.push(Output::Status(device));
+                    }
+                }
+            }
         }
         if let (Requester::Deregister(_), Ok(_)) = (requester, &result) {
             // Deregistered: the registry no longer holds what was captured for it.
@@ -1915,6 +1984,15 @@ impl Bridge {
             if !records.iter().any(|r| &r.attempt.owner.device == device) {
                 let _ = self.registry.deregistered(&status.registration);
                 self.out.push(Output::Status(device.clone()));
+            }
+        }
+        // An operation's error stays with the device: in its bridge once it has one.
+        let errors = std::mem::take(&mut self.errors);
+        for (device, error) in errors {
+            if let Some(link) = self.links.get_mut(&device) {
+                link.error.get_or_insert(error);
+            } else if records.iter().any(|r| r.attempt.owner.device == device) {
+                self.errors.insert(device, error);
             }
         }
         let devices: Vec<String> = self.links.keys().cloned().collect();
