@@ -221,6 +221,10 @@ impl Pairings {
     pub fn apply(&mut self, commit: Commit) {
         self.checkpoint = commit.next;
     }
+    /// The most records it holds.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
     /// The stored form of the current inventory.
     pub fn bytes(&self) -> Vec<u8> {
         serde_json::to_vec(&self.checkpoint).unwrap_or_default()

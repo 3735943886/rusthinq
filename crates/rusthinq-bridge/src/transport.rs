@@ -205,25 +205,3 @@ impl Connector {
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "cloud TCP/TLS connect timed out"))?
     }
 }
-
-/// Prepare ThinQ1 time-sync subscription before opening RTI
-/// (`rusthinq_cloud::pairing::thinq1_setup`). This request does not register a device and is
-/// safe to repeat for each connection attempt.
-pub async fn prepare_thinq1(
-    material: &Material,
-    device: &str,
-    model: &str,
-    device_type: &str,
-) -> io::Result<()> {
-    let task = rusthinq_cloud::pairing::thinq1_setup(material, device, model, device_type)
-        .map_err(|_| invalid())?;
-    let host =
-        crate::cloud::Host::new().map_err(|_| io::Error::other("ThinQ1 setup request failed"))?;
-    match host.run(task).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(rusthinq_cloud::api::Error::Http(_))) => {
-            Err(io::Error::other("ThinQ1 setup rejected"))
-        }
-        _ => Err(io::Error::other("ThinQ1 setup request failed")),
-    }
-}

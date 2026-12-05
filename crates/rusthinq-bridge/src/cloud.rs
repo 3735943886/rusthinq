@@ -71,14 +71,15 @@ fn nonce() -> Result<String, Error> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// What the core cannot do itself: the network, the clock, randomness and OpenSSL.
+/// What the core cannot do itself: the network, the clock, randomness and OpenSSL. Its clock
+/// starts when it is made: clients and the bridge that share one agree on when tokens expire.
 #[derive(Clone)]
-pub(crate) struct Host {
-    pub(crate) http: Http,
+pub struct Host {
+    http: Http,
     epoch: tokio::time::Instant,
 }
 impl Host {
-    pub(crate) fn new() -> Result<Self, Error> {
+    pub fn new() -> Result<Self, Error> {
         let http = Http::builder()
             .https_only(true)
             .dns_resolver(crate::resolver::dns_resolver())
@@ -94,8 +95,45 @@ impl Host {
             epoch: tokio::time::Instant::now(),
         })
     }
-    fn clock(&self) -> Duration {
+    /// Test seam: an LG-compatible service trusted by `root_pem`, with `names` resolved to
+    /// `address`.
+    #[cfg(feature = "test-support")]
+    pub fn with_test_service(
+        mut self,
+        root_pem: &str,
+        names: &[&str],
+        address: std::net::SocketAddr,
+    ) -> Result<Self, Error> {
+        let mut http = Http::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(5))
+            .add_root_certificate(
+                reqwest::Certificate::from_pem(root_pem.as_bytes())
+                    .map_err(|_| Error::InvalidInput)?,
+            );
+        for name in names {
+            http = http.resolve(name, address);
+        }
+        self.http = http.build().map_err(|_| Error::Network)?;
+        Ok(self)
+    }
+    /// The core's clock.
+    pub fn clock(&self) -> Duration {
         self.epoch.elapsed()
+    }
+    /// A time on the core's clock as tokio's.
+    pub fn instant(&self, at: Duration) -> tokio::time::Instant {
+        self.epoch + at
+    }
+    /// The wall clock, as the core takes it.
+    pub fn unix_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or_default()
     }
     /// Runs a flow to its end. A stalled flow is a defect, reported as a crypto failure.
     pub(crate) async fn run<T>(&self, mut task: Task<T>) -> Result<T, Error> {
@@ -108,7 +146,8 @@ impl Host {
             }
         }
     }
-    async fn perform(&self, effect: Effect) -> Answer {
+    /// Carry out one effect. The bridge answers its own queries; one here is a defect.
+    pub async fn perform(&self, effect: Effect) -> Answer {
         match effect {
             Effect::Send(request) => Answer::Response(self.send(request).await),
             Effect::Sleep(duration) => {
@@ -118,10 +157,7 @@ impl Host {
             Effect::Random(count) => Answer::Random(random(count)),
             Effect::Now => Answer::Now {
                 clock: self.clock(),
-                unix_ms: SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or_default(),
+                unix_ms: Self::unix_ms(),
             },
             Effect::Key(kind) => Answer::Key(crate::pairing::key(kind)),
             Effect::Sign { private, data } => Answer::Signed(crate::pairing::sign(&private, &data)),
@@ -247,6 +283,14 @@ impl Client {
         let core = core::Client::new(country, &format!("{}{}", nonce()?, nonce()?))?;
         Ok(Self { host, core })
     }
+    /// A signed-in account from the bridge, on the host whose clock it was signed in by.
+    pub fn from_parts(host: Host, core: core::Client) -> Self {
+        Self { host, core }
+    }
+    /// A new LG client ID: 64 random hex digits.
+    pub fn client_id() -> Result<String, Error> {
+        Ok(format!("{}{}", nonce()?, nonce()?))
+    }
     /// Test seam: an LG-compatible service at `gateway`, trusted by `root_pem`, with
     /// `names` resolved to `address`. Headers, OAuth and request flows are unchanged.
     #[cfg(feature = "test-support")]
@@ -258,20 +302,7 @@ impl Client {
         address: std::net::SocketAddr,
     ) -> Result<Self, Error> {
         let mut client = Self::new(country)?;
-        let mut http = Http::builder()
-            .https_only(true)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(5))
-            .add_root_certificate(
-                reqwest::Certificate::from_pem(root_pem.as_bytes())
-                    .map_err(|_| Error::InvalidInput)?,
-            );
-        for name in names {
-            http = http.resolve(name, address);
-        }
-        client.host.http = http.build().map_err(|_| Error::Network)?;
+        client.host = client.host.with_test_service(root_pem, names, address)?;
         client.core = client.core.with_gateway(gateway)?;
         Ok(client)
     }
@@ -385,32 +416,6 @@ impl Client {
     #[cfg(test)]
     pub(crate) async fn run<T>(&self, task: Task<T>) -> Result<T, Error> {
         self.host.run(task).await
-    }
-}
-
-/// A captured authenticated account for L6's confirmed deregistration contract.
-/// Account replacement does not silently redirect an already admitted removal.
-pub struct CloudDeregistration(std::sync::Arc<Client>);
-impl CloudDeregistration {
-    pub fn new(client: std::sync::Arc<Client>) -> Result<Self, Error> {
-        if !client.authenticated() {
-            return Err(Error::NotAuthenticated);
-        }
-        Ok(Self(client))
-    }
-}
-impl crate::devices::Deregistration for CloudDeregistration {
-    fn deregister(
-        &self,
-        registration: crate::devices::Registration,
-    ) -> crate::devices::DeregisterFuture {
-        let client = self.0.clone();
-        Box::pin(async move {
-            client
-                .remove_device(&registration.device)
-                .await
-                .map_err(std::io::Error::other)
-        })
     }
 }
 
@@ -1051,28 +1056,6 @@ mod tests {
             Error::InvalidResponse
         );
         assert_eq!(task.await.unwrap().len(), 3);
-    }
-    #[tokio::test]
-    async fn deregistration_adapter_requires_authentication_and_remote_confirmation() {
-        use crate::devices::{Deregistration, Registration};
-        assert!(matches!(
-            CloudDeregistration::new(std::sync::Arc::new(Client::new("KR").unwrap())),
-            Err(Error::NotAuthenticated)
-        ));
-        let mut replies = auth_replies();
-        replies.push((200, json!({"resultCode":"9999","result":null}).to_string()));
-        replies.push(ok(Value::Null));
-        let (mut client, task) = mock(replies).await;
-        client.authenticate("refresh").await.unwrap();
-        let adapter = CloudDeregistration::new(std::sync::Arc::new(client)).unwrap();
-        let registration = Registration {
-            device: "d".into(),
-            incarnation: 1,
-            generation: 1,
-        };
-        assert!(adapter.deregister(registration.clone()).await.is_err());
-        adapter.deregister(registration).await.unwrap();
-        assert_eq!(task.await.unwrap().len(), 6);
     }
     #[tokio::test]
     async fn gateway_discovery_retries_reads_and_caches_valid_routes() {

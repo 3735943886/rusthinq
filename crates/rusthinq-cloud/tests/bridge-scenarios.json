@@ -1,0 +1,60 @@
+{
+  "about": "What every host of rusthinq_cloud::link must do. Run by rusthinq-app/tests/bridge_conformance.rs (the daemon's host) and rusthinq-wasm/js/lg-conformance.test.mjs. Each scenario starts with stored credentials, an LG account that lists `d`, and `d` paired (incarnation 1) and enabled, with LG's topics `lg/up`, `lg/provision` and `lg/down`; the host has signed in before the first step. Steps: `connect`: the appliance `d` connects and provisions; `leave`: it disconnects; `report`: it sends a message with `cmd`; `lg_command`: LG sends `cmd` on `lg/down`; `lg_drop`: LG closes its connection; `enable`/`disable`/`unpair`: the operation on `d`, which must succeed; `logout`; `stop`. The trace: `lg connect`, `lg closed`, `lg <topic> <cmd>` for what LG received, `lg delete <device>` for LG's device removal, `appliance <cmd>` for what the appliance received from the bridge, `bridge connected`/`bridge disconnected` as `d`'s bridge status changes. `expect`: each of these entries happens, in any order, after the step. `quiet`: no new entry within that many ms.",
+  "scenarios": [
+    {
+      "name": "bridged both ways",
+      "steps": [
+        { "connect": true, "expect": ["lg connect", "lg lg/provision preDeploy", "lg lg/up completeProvisioning_ack", "bridge connected"] },
+        { "report": "report", "expect": ["lg lg/up report"] },
+        { "lg_command": "control", "expect": ["appliance control"] },
+        { "stop": true }
+      ]
+    },
+    {
+      "name": "LG closing the connection reconnects",
+      "steps": [
+        { "connect": true, "expect": ["lg connect", "lg lg/provision preDeploy", "lg lg/up completeProvisioning_ack", "bridge connected"] },
+        { "lg_drop": true, "expect": ["bridge disconnected", "lg connect", "lg lg/provision preDeploy", "lg lg/up completeProvisioning_ack", "bridge connected"] },
+        { "lg_command": "control", "expect": ["appliance control"] },
+        { "stop": true }
+      ]
+    },
+    {
+      "name": "disable stops the bridge until enabled",
+      "steps": [
+        { "connect": true, "expect": ["lg connect", "lg lg/provision preDeploy", "lg lg/up completeProvisioning_ack", "bridge connected"] },
+        { "disable": true, "expect": ["lg closed", "bridge disconnected"] },
+        { "quiet": 1500 },
+        { "enable": true, "expect": ["lg connect", "lg lg/provision preDeploy", "lg lg/up completeProvisioning_ack", "bridge connected"] },
+        { "stop": true }
+      ]
+    },
+    {
+      "name": "unpair removes the device from the account",
+      "steps": [
+        { "connect": true, "expect": ["lg connect", "lg lg/provision preDeploy", "lg lg/up completeProvisioning_ack", "bridge connected"] },
+        { "unpair": true, "expect": ["lg delete d", "lg closed", "bridge disconnected"] },
+        { "quiet": 1500 },
+        { "stop": true }
+      ]
+    },
+    {
+      "name": "logout ends cloud access",
+      "steps": [
+        { "connect": true, "expect": ["lg connect", "lg lg/provision preDeploy", "lg lg/up completeProvisioning_ack", "bridge connected"] },
+        { "logout": true, "expect": ["lg closed", "bridge disconnected"] },
+        { "quiet": 1500 },
+        { "stop": true }
+      ]
+    },
+    {
+      "name": "the appliance leaving ends its cloud session",
+      "steps": [
+        { "connect": true, "expect": ["lg connect", "lg lg/provision preDeploy", "lg lg/up completeProvisioning_ack", "bridge connected"] },
+        { "leave": true, "expect": ["lg closed", "bridge disconnected"] },
+        { "connect": true, "expect": ["lg connect", "lg lg/provision preDeploy", "lg lg/up completeProvisioning_ack", "bridge connected"] },
+        { "stop": true }
+      ]
+    }
+  ]
+}

@@ -517,13 +517,11 @@ impl AppHandle {
             handle
                 .operate(operation)
                 .await
-                .map_err(|e| match e.kind() {
-                    std::io::ErrorKind::WouldBlock => CloudError::Busy,
-                    std::io::ErrorKind::NotConnected => CloudError::Unavailable,
-                    std::io::ErrorKind::InvalidInput => CloudError::InvalidInput,
-                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied => {
-                        CloudError::Rejected
-                    }
+                .map_err(|failure| match failure.kind {
+                    "busy" => CloudError::Busy,
+                    "stale" | "not_signed_in" => CloudError::Unavailable,
+                    "invalid_input" => CloudError::InvalidInput,
+                    "already_exists" | "permission_denied" => CloudError::Rejected,
                     _ => CloudError::Remote,
                 })?;
             Ok(self.cloud_devices())

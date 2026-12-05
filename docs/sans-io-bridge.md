@@ -16,12 +16,12 @@ Across the workspace, after #139–#144:
 
 | Area | Where | What it does | Plan |
 | --- | --- | --- | --- |
-| LG cloud session | `rusthinq-bridge/session.rs` | ThinQ2 MQTT client to LG and ThinQ1 RTI session, per bridged appliance | **Step 1 (done here)** |
+| LG cloud session | `rusthinq-bridge/session.rs` (removed) | ThinQ2 MQTT client to LG and ThinQ1 RTI session, per bridged appliance | **Step 1 (done here)**; the daemon now runs them through `link` |
 | LG HTTP API | `rusthinq-bridge/cloud.rs` (1,800 lines) | gateway, sign-in URL, token exchange and refresh, device list, removal, certificate OTP, pairing, notification subscription | **Step 2 (done here)** |
 | Pairing material | `rusthinq-bridge/pairing.rs` | the OTP-encrypted certificate request, the stored material's checks | **Step 2 (done here)**; keys, RSA and X.509 stay with the host |
-| Account | `rusthinq-bridge/account.rs` | login state, token renewal timer, inventory | **Step 3 (done here)**: decisions in the core; commands, admission and the store stay with the host |
-| Bridge supervision | `rusthinq-app/cloud_devices.rs` (1,100 lines) | which appliance is bridged, reconnect backoff 1–60 s, owner and stale checks, pairing checkpoints | **Step 6 (done here)**: `rusthinq_cloud::link`; the daemon keeps its tokio supervision for now |
-| Bridge registry | `rusthinq-bridge/devices.rs` | registration, bind and unbind to the appliance session, downlink routing | **Step 4 (done here)** |
+| Account | `rusthinq-bridge/account.rs` | login state, token renewal timer, inventory | **Step 3 (done here)**; since step 7 the account runs in `link`, and `account.rs` keeps admission and what is published of it |
+| Bridge supervision | `rusthinq-app/cloud_devices.rs` (1,100 lines) | which appliance is bridged, reconnect backoff 1–60 s, owner and stale checks, pairing checkpoints | **Step 6 (done here)**: `rusthinq_cloud::link`; **step 7**: the daemon runs it (`rusthinq-bridge/host.rs`) |
+| Bridge registry | `rusthinq-bridge/devices.rs` (removed) | registration, bind and unbind to the appliance session, downlink routing | **Step 4 (done here)**; in `link` since step 7 |
 | Account notifications | `rusthinq-bridge/notifications.rs` | read-only MQTT subscription to account events | **Step 5 (done here)**; the RSA identity stays with the host |
 | Firmware relay | `rusthinq-bridge/passthrough.rs`, `firmware.rs` | HTTPS relay of firmware downloads; `firmware.rs` policy is already pure | `firmware.rs` moves as is; the relay stays a host job |
 | DNS | `rusthinq-bridge/resolver.rs` | DoH or plain DNS for LG hosts (0.1 `[bridge] dns`) | Host: a wasm host uses the platform's resolver. The wire encoding can move if a host needs it |
@@ -99,9 +99,10 @@ own tests on a clock the test holds.
   bind to one appliance session (`Local`: device and session generation), disable and
   deregistration, and the ThinQ1 downlink checks (`bound`, then `thinq1_payload`). Each change
   returns a `Change` for the host to publish.
-- `rusthinq_bridge::devices::BridgeHandle` keeps its API: the core behind a mutex, changes on a
+- `rusthinq_bridge::devices::BridgeHandle` kept its API: the core behind a mutex, changes on a
   broadcast channel, and the checks only a host can make (the appliance session is live and
   ThinQ1, the firmware relay learns the command, the send itself) in the order they always ran.
+  Step 7 removed it: the registry lives in `link`.
 - `Reconnect`: 1 s doubling to a minute, back to 1 s after a session that reached Ready, a
   failure logged only when it is news. `downlink` decides where an LG command goes: withheld (a
   ThinQ2 `ack` for an appliance whose driver acks), the ThinQ1 registry, the ThinQ2 broker, not
@@ -147,10 +148,32 @@ own tests on a clock the test holds.
   quiesce, Ready and Deregister hooks, and sends its appliance commands through the broker with
   receipts of its own. `js/cloud.mjs` answers its effects with Node, and `RuntimeHost` takes an
   `lg` option. `js/lg.test.mjs` runs it end to end against a simulated LG.
-- The daemon does not use `link` yet: `cloud_devices.rs` keeps its tokio tasks. Moving it is a
-  later change.
+- The daemon did not use `link` yet; step 7 below moved it.
 - Not in `link`: the account notification subscription (the `notify_*` ops still offer it),
   the firmware relay, and DNS (the host's resolver).
+
+## Step 7 notes
+
+- The daemon runs `link` too, so the bridge exists once. `rusthinq_bridge::host` is its tokio
+  host: reqwest and OpenSSL answer the effects (`cloud::Host`, whose clock the published
+  clients share), OpenSSL TLS carries LG's connections (`transport::Connector`, from the pairing
+  material), and each effect, store, delivery and connection is one task owned by `host::run`.
+  The account's credential store and the pairing file store what the bridge asks, one at a
+  time and in order. `rusthinq-app`'s `cloud_devices.rs` is the appliance side only: what the
+  runtime knows of each appliance, its events, the broker and server sends (the firmware relay
+  learns each LG command first), the pairing file and the forget hooks (`runtime::CloudRemoval`).
+- The account in `link` behaves as `rusthinq-bridge`'s account runtime did: login, complete,
+  refresh and logout; the sign-in page's client kept apart from the account in use;
+  credentials stored before a sign-in is used; logout at once, cancelling what was admitted
+  before it (an LG request not yet sent is not sent); a refused renewal stops using the
+  account but keeps its credentials; operations end with the account they ran for; disabling
+  needs no account. `account.rs` keeps the admission (two channels, the epoch bumped as a
+  logout is admitted) and publishes status, the signed-in client and the inventory;
+  `account::Runtime::run` runs the account alone, without appliances.
+- Nothing starts before the host's first tick, so a test gateway applies before the stored
+  credentials sign in; a host already stopped carries nothing out.
+- Removed: the daemon's tokio sessions (`session.rs`), `devices::BridgeHandle`,
+  `CloudDeregistration` and `transport::prepare_thinq1`, all now in `link`.
 
 ## Keeping the boundary
 
@@ -170,8 +193,11 @@ The same rules hold for every sans-IO core (`rusthinq-protocol`, `-broker`, `-ce
   tracing or log under one of them. The `wasm32-unknown-unknown` builds after it catch what
   needs the OS; the `cargo tree` check also catches what compiles anywhere.
 - **Behaviour both hosts must have is tested once, on both.** The runtime's is
-  `rusthinq-runtime/tests/host-scenarios.json`, run by the daemon's and the wasm host. The
-  bridge gets the same once the daemon runs on `link`.
+  `rusthinq-runtime/tests/host-scenarios.json`, the bridge's
+  `rusthinq-cloud/tests/bridge-scenarios.json` (bridging both ways, LG reconnects, disable and
+  enable, unpair, logout, the appliance leaving), each run by the daemon's host
+  (`rusthinq-app/tests/host_conformance.rs`, `bridge_conformance.rs`) and the wasm host
+  (`js/conformance.test.mjs`, `js/lg-conformance.test.mjs`) against their own fake LG.
 
 `link` is one module per concern: `link/mod.rs` (the API, the inputs and the flow driver),
 `account_jobs.rs` (sign-in, renewal, logout and the credential store), `operations.rs` (the

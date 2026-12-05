@@ -1,8 +1,6 @@
 //! L6: assembles the runtime core's host and its public handles. `pump` runs it.
 use crate::lifecycle_storage::Storage;
 #[cfg(feature = "bridge")]
-use rusthinq_bridge::devices::{BridgeHandle, Deregistration, Registration};
-#[cfg(feature = "bridge")]
 use rusthinq_lifecycle::Action;
 use rusthinq_lifecycle::{Device, Model, SessionKey};
 use rusthinq_runtime::command_payload;
@@ -307,10 +305,22 @@ pub struct Runtime {
     #[cfg(test)]
     store_gate: Option<pump::Gate>,
 }
+/// What forgetting a device asks of the LG bridge: stop it, then tell LG it is gone.
+#[cfg(feature = "bridge")]
+pub trait CloudRemoval: Send + Sync {
+    /// Stop the device's bridge before it is forgotten: whether LG must be told, or why the
+    /// removal is refused now.
+    fn quiesce(&self, device: &str, incarnation: Option<u64>) -> Result<bool, String>;
+    /// Tell LG the quiesced device is gone. Success means LG confirmed it; dropping the
+    /// future cancels it.
+    fn deregister(
+        &self,
+        device: String,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
+}
 #[cfg(feature = "bridge")]
 struct Bridge {
-    handle: BridgeHandle,
-    deregistration: Arc<dyn Deregistration>,
+    removal: Arc<dyn CloudRemoval>,
     deadline: Duration,
 }
 impl Runtime {
@@ -612,12 +622,11 @@ impl Runtime {
         self.refill = Some((count, low_water));
         Ok(self)
     }
-    /// Supply a confirmed-registration inventory and cancellation-safe cloud adapter.
+    /// The LG bridge that forgetting a device stops and deregisters, within `deadline`.
     #[cfg(feature = "bridge")]
     pub fn with_bridge(
         mut self,
-        handle: BridgeHandle,
-        deregistration: Arc<dyn Deregistration>,
+        removal: Arc<dyn CloudRemoval>,
         deadline: Duration,
     ) -> io::Result<Self> {
         if deadline.is_zero() {
@@ -626,11 +635,7 @@ impl Runtime {
                 "zero deregistration deadline",
             ));
         }
-        self.bridge = Some(Bridge {
-            handle,
-            deregistration,
-            deadline,
-        });
+        self.bridge = Some(Bridge { removal, deadline });
         Ok(self)
     }
     /// Attach an exclusive connected MQTT session and its durable inventory before run.

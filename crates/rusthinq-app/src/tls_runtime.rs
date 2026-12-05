@@ -51,10 +51,10 @@ impl Service {
     pub async fn with_cloud_devices(
         mut self,
         path: std::path::PathBuf,
-        account: crate::cloud_account::Handle,
+        account: crate::cloud_account::Runtime,
         firmware: rusthinq_bridge::passthrough::Relay,
     ) -> io::Result<(Self, crate::cloud_devices::Runtime)> {
-        let (handle, cloud, bridge) = crate::cloud_devices::Runtime::open(
+        let (handle, cloud) = crate::cloud_devices::Runtime::open(
             path,
             account,
             self.handle(),
@@ -64,9 +64,9 @@ impl Service {
         )
         .await?;
         self.handle().attach_cloud_devices(handle.clone())?;
-        self.runtime =
-            self.runtime
-                .with_bridge(bridge, Arc::new(handle), Duration::from_secs(90))?;
+        self.runtime = self
+            .runtime
+            .with_bridge(Arc::new(handle), Duration::from_secs(90))?;
         Ok((self, cloud))
     }
     pub fn background_tasks(&self) -> crate::runtime::BackgroundTasks {

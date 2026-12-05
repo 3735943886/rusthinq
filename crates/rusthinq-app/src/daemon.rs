@@ -434,8 +434,6 @@ pub struct Daemon {
     management: Option<(crate::management::Config, TcpListener)>,
     external_mqtt: Option<crate::external_mqtt::Runtime>,
     #[cfg(feature = "bridge")]
-    cloud_account: Option<(crate::cloud_account::Handle, crate::cloud_account::Runtime)>,
-    #[cfg(feature = "bridge")]
     cloud_devices: Option<crate::cloud_devices::Runtime>,
     #[cfg(feature = "scripting")]
     driver_watch: Option<crate::drivers::Config>,
@@ -674,15 +672,13 @@ impl Daemon {
             None
         };
         #[cfg(feature = "bridge")]
-        if let Some((account, _)) = &cloud_account {
-            service.handle().attach_cloud_account(account.clone())?;
-        }
-        #[cfg(feature = "bridge")]
-        let cloud_devices = if let Some((account, _)) = &cloud_account {
+        let cloud_devices = if let Some((account, runtime)) = cloud_account {
+            service.handle().attach_cloud_account(account)?;
+            // The account runs in the bridge, with the devices.
             let (configured, cloud) = service
                 .with_cloud_devices(
                     pairing_path.expect("account path"),
-                    account.clone(),
+                    runtime,
                     firmware.clone(),
                 )
                 .await?;
@@ -705,8 +701,6 @@ impl Daemon {
             firmware,
             management,
             external_mqtt,
-            #[cfg(feature = "bridge")]
-            cloud_account,
             #[cfg(feature = "bridge")]
             cloud_devices,
             #[cfg(feature = "scripting")]
@@ -830,10 +824,6 @@ impl Daemon {
         #[cfg(feature = "bridge")]
         if let Some(runtime) = self.cloud_devices {
             tasks.spawn(runtime.run(core_stop.subscribe()));
-        }
-        #[cfg(feature = "bridge")]
-        if let Some((_, runtime)) = self.cloud_account {
-            tasks.spawn(runtime.run(services_stopped.clone()));
         }
         if let Some((config, listener)) = self.management {
             tasks.spawn(crate::management::serve(
