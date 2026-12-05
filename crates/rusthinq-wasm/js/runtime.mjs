@@ -11,7 +11,21 @@
 //
 // After a trap (`onTrap`) the instance is gone and every connection was dropped: open a new
 // engine from the last saved bytes. `on_drop` did not run then, so mark the devices unavailable yourself.
+//
+// With `lg`, the LG bridge runs too (`cloud.mjs` answers what it asks of the host):
+//
+//   lg: { country: 'KR', load, savePairings, saveCredentials }
+//
+// `load()` returns `{pairings, credentials}` as last saved (either may be null);
+// `savePairings(bytes)` must replace them atomically and resolve once durable;
+// `saveCredentials(credentials)` stores `{country, refresh}`, or deletes them for null. Both
+// hold LG account secrets and device keys: keep them private. Then `host.lg(command, fields)`
+// manages it (`sign_in_url`, `sign_in`, `logout`, `pair`, `adopt`, `enable`, `unpair`, as
+// rusthinq-wasm's `lg_command`), `host.lgStatus()` reports it, and `onEvent` gets
+// `lg_status`, `lg_account`, `lg_inventory` and `lg_log` events.
+import crypto from 'node:crypto';
 import { ApplianceBroker, systemClock } from './broker.mjs';
+import { LgSockets, answer as lgAnswer } from './cloud.mjs';
 import { RusthinqError } from './rusthinq-wasm.mjs';
 
 const base64 = (bytes) => Buffer.from(bytes).toString('base64');
@@ -31,6 +45,8 @@ export class RuntimeHost {
   #closed = false;
   #draining = false;
   #onStopped = null;
+  #lgSockets;
+  #lgSaving = Promise.resolve();
 
   /**
    * @param {import('./rusthinq-wasm.mjs').RusthinqWasm} engine configured and with its sources
@@ -51,6 +67,16 @@ export class RuntimeHost {
     }
     // With an error this rejects, and nothing was admitted.
     host.#handle(host.#call('runtime_stored', { error }));
+    if (options.lg) {
+      const { pairings = null, credentials = null } = (await options.lg.load()) ?? {};
+      host.#handle(host.#call('lg_open', {
+        // A new client ID each start, as the daemon's.
+        client_id: crypto.randomBytes(32).toString('hex'),
+        country: options.lg.country,
+        pairings_b64: pairings == null ? null : base64(pairings),
+        credentials,
+      }));
+    }
     return host;
   }
 
@@ -64,6 +90,10 @@ export class RuntimeHost {
       clock: this.#options.clock ?? systemClock,
       writeTimeoutMs: this.#options.writeTimeoutMs,
     });
+    this.#lgSockets = new LgSockets(
+      (conn, event) => this.#background(() => this.#handle(this.#call('lg_socket', { conn, ...event }))),
+      { connect: this.#options.lg?.connect },
+    );
     // Whichever op trapped, the broker's included.
     engine.onTrap((trap) => this.#trap(trap));
   }
@@ -100,6 +130,16 @@ export class RuntimeHost {
     return this.#engine.call('runtime_devices').devices;
   }
 
+  /** An LG bridge command (`lg_command`'s); resolves with its result. */
+  lg(command, fields = {}) {
+    return this.#request('lg_command', { ...fields, command });
+  }
+
+  /** `{account, devices}`: the LG account and each paired device's bridge. */
+  lgStatus() {
+    return this.#engine.call('lg_status');
+  }
+
   sessions() {
     return this.#broker.sessions();
   }
@@ -109,6 +149,7 @@ export class RuntimeHost {
     if (this.#trapped) return Promise.reject(this.#trapped);
     this.#stopping ??= new Promise((resolve, reject) => {
       this.#onStopped = { resolve, reject };
+      this.#lgSockets.closeAll();
       this.#background(() => this.#broker.stop());
       this.#stopRuntime();
     });
@@ -158,6 +199,7 @@ export class RuntimeHost {
     this.#requests.clear();
     this.#onStopped?.reject(error);
     this.#broker.abandon();
+    this.#lgSockets.closeAll();
     this.#guard(() => this.#options.onTrap(error));
   }
 
@@ -228,6 +270,37 @@ export class RuntimeHost {
       else waiting?.resolve(result);
     } else if (item.event) {
       this.#guard(() => this.#options.onEvent(item.event));
+    } else if (item.poll !== undefined) {
+      this.#broker.wake(item.poll);
+    } else {
+      this.#runLg(item);
+    }
+  }
+
+  #runLg(item) {
+    if (item.lg_effect) {
+      const { id, ...effect } = item.lg_effect;
+      lgAnswer(effect, { request: this.#options.lg?.request })
+        .then((answer) => this.#background(() => this.#handle(this.#call('lg_answer', { id, answer }))))
+        .catch((error) => this.#options.onDiagnostic(`LG effect failed: ${error?.message ?? error}`));
+    } else if (item.lg_store) {
+      const { id, b64 } = item.lg_store;
+      const bytes = Buffer.from(b64, 'base64');
+      this.#lgSaving = this.#lgSaving
+        .then(() => this.#options.lg.savePairings(bytes))
+        .then(() => null, (error) => String(error?.message ?? error ?? 'save failed'))
+        .then((error) => this.#background(() => this.#handle(this.#call('lg_stored', { id, error }))));
+    } else if (item.lg_credentials !== undefined) {
+      const credentials = item.lg_credentials;
+      this.#lgSaving = this.#lgSaving
+        .then(() => this.#options.lg.saveCredentials(credentials))
+        .catch((error) => this.#options.onDiagnostic(`LG credentials not saved: ${error?.message ?? error}`));
+    } else if (item.lg_connect) {
+      this.#lgSockets.open(item.lg_connect);
+    } else if (item.lg_write) {
+      this.#lgSockets.write(item.lg_write.conn, item.lg_write.b64);
+    } else if (item.lg_close !== undefined) {
+      this.#lgSockets.close(item.lg_close);
     }
   }
 
