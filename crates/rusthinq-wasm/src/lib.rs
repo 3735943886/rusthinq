@@ -209,7 +209,9 @@ fn outputs(outputs: &[Output]) -> Value {
 /// effects the host answers (`cloud_client`, `cloud_client_status`, `cloud_logout`,
 /// `cloud_flow`, `cloud_resume`, `cloud_code`, `cloud_renewal`), reconnecting and routing
 /// (`cloud_ended`, `cloud_delay`, `cloud_forget`, `cloud_route`), the registry (`bridge_*`) and
-/// account notifications (`notify_*`). See `cloud.rs`.
+/// account notifications (`notify_*`). See `cloud.rs`. The whole bridge inside the open runtime:
+/// `lg_open`, `lg_command`, `lg_answer`, `lg_stored`, `lg_socket` and `lg_status`; see `lg.rs`
+/// and `js/runtime.mjs`, which drives it with `js/cloud.mjs`.
 pub fn handle(engine: &mut Engine, request: &str) -> String {
     let response = serde_json::from_str::<Value>(request)
         .map_err(|error| invalid(format!("not JSON: {error}")))

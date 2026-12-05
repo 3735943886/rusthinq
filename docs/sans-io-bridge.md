@@ -20,7 +20,7 @@ Across the workspace, after #139–#144:
 | LG HTTP API | `rusthinq-bridge/cloud.rs` (1,800 lines) | gateway, sign-in URL, token exchange and refresh, device list, removal, certificate OTP, pairing, notification subscription | **Step 2 (done here)** |
 | Pairing material | `rusthinq-bridge/pairing.rs` | the OTP-encrypted certificate request, the stored material's checks | **Step 2 (done here)**; keys, RSA and X.509 stay with the host |
 | Account | `rusthinq-bridge/account.rs` | login state, token renewal timer, inventory | **Step 3 (done here)**: decisions in the core; commands, admission and the store stay with the host |
-| Bridge supervision | `rusthinq-app/cloud_devices.rs` (1,100 lines) | which appliance is bridged, reconnect backoff 1–60 s, owner and stale checks, pairing checkpoints | Step 4 |
+| Bridge supervision | `rusthinq-app/cloud_devices.rs` (1,100 lines) | which appliance is bridged, reconnect backoff 1–60 s, owner and stale checks, pairing checkpoints | **Step 6 (done here)**: `rusthinq_cloud::link`; the daemon keeps its tokio supervision for now |
 | Bridge registry | `rusthinq-bridge/devices.rs` | registration, bind and unbind to the appliance session, downlink routing | **Step 4 (done here)** |
 | Account notifications | `rusthinq-bridge/notifications.rs` | read-only MQTT subscription to account events | **Step 5 (done here)**; the RSA identity stays with the host |
 | Firmware relay | `rusthinq-bridge/passthrough.rs`, `firmware.rs` | HTTPS relay of firmware downloads; `firmware.rs` policy is already pure | `firmware.rs` moves as is; the relay stays a host job |
@@ -29,7 +29,7 @@ Across the workspace, after #139–#144:
 | External MQTT, retained cleanup, MQTT commands | `rusthinq-app/external_mqtt.rs`, `cleanup_mqtt.rs`, `retained_cleanup.rs`, `mqtt_commands.rs` | publishing to the user's broker | Daemon only: a consumer adapter, not core |
 | Management API, dashboard, backup | `rusthinq-app/management.rs`, `api.rs`, `backup.rs` | HTTP for HA, rusthinqctl and the dashboard | Daemon only |
 | Driver file watching | `rusthinq-app/driver_watch.rs` | reload on file change | Daemon only; a wasm host passes driver source |
-| Persistence formats | `pairing_storage.rs`, `cloud_account.rs`, `lifecycle_storage.rs` | file formats of pairings, account, devices | The device ledger is already the runtime's. Pairing and account records move with steps 3–4 so a wasm host can store them |
+| Persistence formats | `pairing_storage.rs`, `cloud_account.rs`, `lifecycle_storage.rs` | file formats of pairings, account, devices | The device ledger is already the runtime's. Pairings: **`rusthinq_cloud::pairings` (done here)**, the daemon's file wraps it; the account's credentials are `{country, refresh}` |
 | Observability | `rusthinq-app/observability.rs` | counters for `/api/health` | Daemon; small, could move later |
 | Tools | `rusthinq-tools` (`rusthinq-setup`, packet tools) | CLI | Out of scope |
 
@@ -49,6 +49,9 @@ Across the workspace, after #139–#144:
 4. **Supervision and registry.** Which appliance is bridged, the session generation, backoff,
    the owner and stale checks, the bind between the appliance session and its cloud session.
 5. **Notifications**, then the wasm host's bridge API.
+6. **The whole bridge for a wasm host.** The pairing inventory, certificate requests and ThinQ1
+   setup in the core; one state machine for account, operations and sessions; inside the wasm
+   runtime, and a Node host for it.
 
 Each step keeps the daemon's behaviour: its existing tests pass unchanged, and the core gets its
 own tests on a clock the test holds.
@@ -119,6 +122,32 @@ own tests on a clock the test holds.
   `bridge_*` (the registry) and `notify_*`, described in `rusthinq-wasm/src/cloud.rs`. A flow's
   effects go out as JSON and come back as answers; `effects::Task::map` lets the module keep
   flows of different results side by side. Native tests drive the ABI as a host would.
-- Not done: a JS module that answers the effects from Node (`fetch` for HTTPS, `crypto` for
-  keys and RSA, `tls` with the pairing certificate for the session). That belongs with the first
-  wasm host that bridges.
+- The JS module that answers the effects from Node came with step 6.
+
+## Step 6 notes
+
+- `rusthinq_cloud::pairings`: the pairing intent inventory and its stored format (unchanged),
+  as commits the host stores before they take effect. `rusthinq-app`'s `pairing_storage` wraps
+  it and keeps the OpenSSL checks.
+- `rusthinq_cloud::pairing::thinq1_setup`: the ThinQ1 time-sync request before each RTI
+  connection. This fixed a daemon bug: it sent the request to `service(http_server)`, which
+  accepts only `ssl`/`mqtts` URLs while `http_server` is `https`, so every ThinQ1 bridge attempt
+  failed before connecting.
+- Certificate requests are built in Rust (`rusthinq-certificates::request_info`,
+  `request_pem`; byte-identical to OpenSSL's, checked by `certificate_parity`). The host only
+  makes keys (`Effect::Key`) and signs (`Effect::Sign`), so a wasm host needs no X.509 writer.
+- `rusthinq_cloud::link::Bridge` is the whole bridge for a host: the account and its renewal,
+  the pairings, the operations (pair, adopt, enable, unpair, the runtime's deregistration and
+  the account reconciliation, one at a time, each with a deadline) and one cloud session per
+  enabled appliance with the daemon's activation, delivery, unbind and backoff rules. Flows ask
+  the bridge itself through `Effect::Link`; sleeps and the clock come from the host's `now`. A
+  store that lands after its operation timed out still takes effect.
+- The wasm runtime holds it once `lg_open`ed (`rusthinq-wasm/src/lg.rs`): it is told each
+  appliance from the runtime's state, takes the broker's events first, answers the runtime's
+  quiesce, Ready and Deregister hooks, and sends its appliance commands through the broker with
+  receipts of its own. `js/cloud.mjs` answers its effects with Node, and `RuntimeHost` takes an
+  `lg` option. `js/lg.test.mjs` runs it end to end against a simulated LG.
+- The daemon does not use `link` yet: `cloud_devices.rs` keeps its tokio tasks. Moving it is a
+  later change.
+- Not in `link`: the account notification subscription (the `notify_*` ops still offer it),
+  the firmware relay, and DNS (the host's resolver).
