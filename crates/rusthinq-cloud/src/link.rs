@@ -779,7 +779,7 @@ async fn reconcile(io: Io, client: Client, absent: BTreeSet<String>) -> Result<V
 }
 
 impl Bridge {
-    /// `client_id` is this installation's LG client ID (64 hex digits, random once and kept).
+    /// `client_id` is the LG client ID: 64 random hex digits (the daemon makes one per start).
     /// `pairings` and `credentials` are what was stored; `country` is used until a sign-in.
     pub fn new(
         client_id: &str,
@@ -788,6 +788,12 @@ impl Bridge {
         credentials: Option<Credentials>,
         now: Now,
     ) -> Result<Self, Failure> {
+        if client_id.len() != 64 || !client_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Failure::new(
+                "invalid_input",
+                "the client ID is 64 hex digits",
+            ));
+        }
         let country = credentials.as_ref().map_or(country, |c| c.country.as_str());
         let client = Client::new(country, client_id)
             .map_err(|_| Failure::new("invalid_input", "invalid country or client ID"))?;
@@ -910,9 +916,28 @@ impl Bridge {
         self.advance();
     }
     /// A ThinQ2 appliance session finished provisioning: what it deployed.
-    pub fn ready(&mut self, local: &Local, deploy: Value) {
+    /// A ThinQ2 appliance session finished provisioning: what it deployed. Its cloud session
+    /// starts only after this.
+    pub fn ready(&mut self, local: &Local, deploy: Value, now: Now) {
+        self.now = now;
         self.deploys
             .insert(local.device.clone(), (local.generation, deploy));
+        self.evaluate(&local.device);
+        self.advance();
+    }
+    /// Appliance events were lost: what the cloud sessions relay can no longer be trusted, so
+    /// they start again, as the daemon's.
+    pub fn lost(&mut self, now: Now) {
+        self.now = now;
+        let devices: Vec<String> = self.links.keys().cloned().collect();
+        for device in devices {
+            self.end(
+                &device,
+                Err("cloud source events lost".into()),
+                Cause::Ended,
+            );
+        }
+        self.advance();
     }
     pub fn uplink(&mut self, local: &Local, uplink: Uplink, now: Now) {
         self.now = now;
@@ -1733,7 +1758,13 @@ impl Bridge {
         {
             return None;
         }
-        appliance.session.map(|generation| Local {
+        let generation = appliance.session?;
+        if matches!(link.material, Material::ThinQ2 { .. })
+            && self.deploys.get(device).map(|(g, _)| *g) != Some(generation)
+        {
+            return None;
+        }
+        Some(generation).map(|generation| Local {
             device: device.into(),
             generation,
         })

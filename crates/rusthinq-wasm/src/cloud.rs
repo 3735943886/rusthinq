@@ -118,7 +118,7 @@ struct Pending {
     waiting: Kind,
 }
 #[derive(Clone, Copy)]
-enum Kind {
+pub(crate) enum Kind {
     Send,
     Sleep,
     Random,
@@ -756,7 +756,7 @@ fn step(
         Step::Stalled => Err(failure("stalled", "the flow can make no progress")),
     }
 }
-fn effect_json(effect: Effect) -> (Kind, Value) {
+pub(crate) fn effect_json(effect: Effect) -> (Kind, Value) {
     match effect {
         Effect::Send(request) => (
             Kind::Send,
@@ -794,7 +794,7 @@ fn effect_json(effect: Effect) -> (Kind, Value) {
         Effect::Link(_) => (Kind::Verify, Value::Null),
     }
 }
-fn parse_answer(kind: Kind, answer: &Map<String, Value>) -> Result<Answer, Failure> {
+pub(crate) fn parse_answer(kind: Kind, answer: &Map<String, Value>) -> Result<Answer, Failure> {
     let error = answer.get("error").map(parse_api_error);
     let base64 = |name: &str| bytes(answer, name);
     Ok(match kind {

@@ -31,6 +31,7 @@ mod broker;
 mod certificates;
 mod cloud;
 mod https;
+mod lg;
 mod runtime;
 
 /// Bumped when a request or response changes incompatibly.

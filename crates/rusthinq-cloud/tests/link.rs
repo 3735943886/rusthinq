@@ -215,10 +215,6 @@ fn bridged() -> (Host, u64) {
         device: "d".into(),
         generation: 7,
     };
-    host.bridge.ready(
-        &local,
-        json!({ "data": { "appInfo": {}, "platformInfo": {} } }),
-    );
     host.bridge.appliance("d", Some(online(7)), host.now);
     host.settle();
     // The appliance makes the bridge wanted: the account is reconciled as well.
@@ -229,6 +225,15 @@ fn bridged() -> (Host, u64) {
             .any(|o| matches!(o, Output::Inventory(list) if list.len() == 1)),
         "{out:?}"
     );
+    // Nothing is bridged before the appliance session's Ready.
+    assert!(out.iter().all(|o| !matches!(o, Output::Connect { .. })));
+    host.bridge.ready(
+        &local,
+        json!({ "data": { "appInfo": {}, "platformInfo": {} } }),
+        host.now,
+    );
+    host.settle();
+    let out = host.take();
     let conn = connect(&out);
     host.socket(conn, Socket::Connected);
     assert_eq!(writes(&host.take()), 1, "CONNECT");
