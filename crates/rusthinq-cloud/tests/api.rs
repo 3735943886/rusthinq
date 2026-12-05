@@ -75,6 +75,7 @@ impl Host {
             Effect::Verify(Check::Certificates(_) | Check::Material(..)) => {
                 Answer::Verified(Ok(()))
             }
+            Effect::Link(query) => panic!("{query:?}"),
         }
     }
 }

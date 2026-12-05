@@ -129,6 +129,8 @@ impl Host {
                 Answer::Encrypted(crate::pairing::encrypt(&key, &plain))
             }
             Effect::Verify(check) => Answer::Verified(crate::pairing::verify(&check)),
+            // Only the link's own flows ask it; it answers them itself.
+            Effect::Link(_) => Answer::Link(rusthinq_cloud::link::Reply::Done),
         }
     }
     /// A failed status wins over a failure reading its body.

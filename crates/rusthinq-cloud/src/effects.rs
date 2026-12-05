@@ -41,6 +41,8 @@ pub enum Effect {
     },
     /// A check that needs X.509 and key parsing.
     Verify(Check),
+    /// What only the embedding [`Bridge`](crate::link::Bridge) knows; it answers this itself.
+    Link(crate::link::Query),
 }
 /// The host's answer to an [`Effect`], of the same kind.
 #[derive(Debug)]
@@ -53,6 +55,7 @@ pub enum Answer {
     Signed(Result<Vec<u8>, Error>),
     Encrypted(Result<Vec<u8>, Error>),
     Verified(Result<(), Error>),
+    Link(crate::link::Reply),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyKind {
@@ -244,7 +247,7 @@ impl<T: Send + 'static> Task<T> {
 }
 /// Runs `task` inside another flow, passing its effects through to that flow's host. `None` if
 /// it stalled.
-pub(crate) async fn run_inline<T>(io: &Io, mut task: Task<T>) -> Option<T> {
+pub async fn run_inline<T>(io: &Io, mut task: Task<T>) -> Option<T> {
     let mut answer = None;
     loop {
         match task.resume(answer.take()) {

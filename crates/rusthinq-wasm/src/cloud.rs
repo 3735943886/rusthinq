@@ -727,6 +727,13 @@ fn step(
     answer: Option<Answer>,
 ) -> Result<Value, Failure> {
     match pending.task.resume(answer) {
+        // Only the link's own flows ask it; nothing here does.
+        Step::Effect(Effect::Link(_)) => step(
+            cloud,
+            id,
+            pending,
+            Some(Answer::Link(rusthinq_cloud::link::Reply::Done)),
+        ),
         Step::Effect(effect) => {
             let (kind, value) = effect_json(effect);
             pending.waiting = kind;
@@ -784,6 +791,7 @@ fn effect_json(effect: Effect) -> (Kind, Value) {
         Effect::Verify(Check::Certificates(pem)) => {
             (Kind::Verify, json!({ "verify": { "certificates": pem } }))
         }
+        Effect::Link(_) => (Kind::Verify, Value::Null),
     }
 }
 fn parse_answer(kind: Kind, answer: &Map<String, Value>) -> Result<Answer, Failure> {

@@ -9,6 +9,7 @@ pub mod account;
 pub mod api;
 pub mod bridge;
 pub mod effects;
+pub mod link;
 pub mod notifications;
 pub mod pairing;
 pub mod pairings;
