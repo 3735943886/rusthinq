@@ -7,6 +7,7 @@
 //! Flows log through `tracing`, which records nothing until a host installs a subscriber.
 pub mod account;
 pub mod api;
+pub mod bridge;
 pub mod effects;
 pub mod pairing;
 pub mod session;

@@ -1,11 +1,11 @@
-//! L4 registration ownership and generation-fenced ThinQ1 downlink dispatch.
-//! Cloud adapters must supply authenticated downlinks and confirmed deregistration.
+//! L4 registration ownership and generation-fenced ThinQ1 downlink dispatch, on
+//! `rusthinq_cloud::bridge::Registry`. Cloud adapters must supply authenticated downlinks and
+//! confirmed deregistration.
 use crate::passthrough::Relay;
+pub use rusthinq_cloud::bridge::Registration;
+use rusthinq_cloud::bridge::{self as core, Change, Local, Registry};
 use rusthinq_server::{Receipt, Reject, ServerHandle, SessionId};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
 pub type DeregisterFuture =
@@ -16,12 +16,6 @@ pub trait Deregistration: Send + Sync {
     fn deregister(&self, registration: Registration) -> DeregisterFuture;
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Registration {
-    pub device: String,
-    pub incarnation: u64,
-    pub generation: u64,
-}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
     pub registration: Registration,
@@ -48,154 +42,109 @@ pub enum Error {
     HostEvidence(String),
     Transport(Reject),
 }
-struct State {
-    entries: BTreeMap<String, Status>,
-    next: u64,
+fn local(id: &SessionId) -> Local {
+    Local {
+        device: id.device.clone(),
+        generation: id.generation,
+    }
+}
+fn session(local: Local) -> SessionId {
+    SessionId {
+        device: local.device,
+        generation: local.generation,
+    }
+}
+fn status(status: core::Status) -> Status {
+    Status {
+        registration: status.registration,
+        enabled: status.enabled,
+        local: status.local.map(session),
+        last_local_generation: status.last_local_generation,
+    }
+}
+fn event(change: Change) -> Event {
+    match change {
+        Change::Changed(changed) => Event::Changed(status(changed)),
+        Change::Deregistered(registration) => Event::Deregistered(registration),
+    }
+}
+impl From<core::Error> for Error {
+    fn from(error: core::Error) -> Self {
+        match error {
+            core::Error::InvalidConfig => Self::InvalidConfig,
+            core::Error::InvalidIdentity => Self::InvalidIdentity,
+            core::Error::Capacity => Self::Capacity,
+            core::Error::GenerationExhausted => Self::GenerationExhausted,
+            core::Error::Stale => Self::Stale,
+            core::Error::Disabled => Self::Disabled,
+            core::Error::IncarnationConflict => Self::IncarnationConflict,
+            core::Error::InvalidPayload => Self::InvalidPayload,
+        }
+    }
 }
 struct Shared {
-    state: Mutex<State>,
-    capacity: usize,
-    max_payload: usize,
+    registry: Mutex<Registry>,
     events: broadcast::Sender<Event>,
 }
+/// The daemon's registry: the core's, shared between tasks, with its changes broadcast.
 #[derive(Clone)]
 pub struct BridgeHandle(Arc<Shared>);
 impl BridgeHandle {
     pub fn new(capacity: usize, max_payload: usize, event_capacity: usize) -> Result<Self, Error> {
-        if capacity == 0
-            || max_payload == 0
-            || max_payload > i32::MAX as usize
-            || event_capacity == 0
-        {
+        if event_capacity == 0 {
             return Err(Error::InvalidConfig);
         }
+        let registry = Registry::new(capacity, max_payload)?;
         let (events, _) = broadcast::channel(event_capacity);
         Ok(Self(Arc::new(Shared {
-            state: Mutex::new(State {
-                entries: BTreeMap::new(),
-                next: 0,
-            }),
-            capacity,
-            max_payload,
+            registry: Mutex::new(registry),
             events,
         })))
+    }
+    fn registry(&self) -> std::sync::MutexGuard<'_, Registry> {
+        self.0.registry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn publish(&self, change: Change) {
+        let _ = self.0.events.send(event(change));
     }
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.0.events.subscribe()
     }
     pub fn snapshot(&self) -> Vec<Status> {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .values()
-            .cloned()
-            .collect()
+        self.registry().snapshot().into_iter().map(status).collect()
     }
     /// Record a registration established by the cloud adapter. Re-enabling the
     /// same incarnation preserves its registration; local reconnect never dials.
     pub fn registered(&self, device: String, incarnation: u64) -> Result<Registration, Error> {
-        if device.is_empty()
-            || device.len() > 256
-            || device.chars().any(char::is_control)
-            || incarnation == 0
-        {
-            return Err(Error::InvalidIdentity);
-        }
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(status) = state.entries.get_mut(&device) {
-            if status.registration.incarnation != incarnation {
-                return Err(Error::IncarnationConflict);
-            }
-            status.enabled = true;
-            let _ = self.0.events.send(Event::Changed(status.clone()));
-            return Ok(status.registration.clone());
-        }
-        if state.entries.len() >= self.0.capacity {
-            return Err(Error::Capacity);
-        }
-        state.next = state
-            .next
-            .checked_add(1)
-            .ok_or(Error::GenerationExhausted)?;
-        let registration = Registration {
-            device: device.clone(),
-            incarnation,
-            generation: state.next,
-        };
-        let status = Status {
-            registration: registration.clone(),
-            enabled: true,
-            local: None,
-            last_local_generation: 0,
-        };
-        state.entries.insert(device, status.clone());
-        let _ = self.0.events.send(Event::Changed(status));
+        let mut registry = self.registry();
+        let (registration, change) = registry.registered(device, incarnation)?;
+        self.publish(change);
         Ok(registration)
     }
-    fn update(
-        &self,
-        registration: &Registration,
-        update: impl FnOnce(&mut Status) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        let status = state
-            .entries
-            .get_mut(&registration.device)
-            .filter(|status| status.registration == *registration)
-            .ok_or(Error::Stale)?;
-        update(status)?;
-        let _ = self.0.events.send(Event::Changed(status.clone()));
+    pub fn bind(&self, registration: &Registration, local: SessionId) -> Result<(), Error> {
+        let mut registry = self.registry();
+        let change = registry.bind(registration, self::local(&local))?;
+        self.publish(change);
         Ok(())
     }
-    pub fn bind(&self, registration: &Registration, local: SessionId) -> Result<(), Error> {
-        if local.device != registration.device || local.generation == 0 {
-            return Err(Error::InvalidIdentity);
-        }
-        self.update(registration, |status| {
-            if local.generation < status.last_local_generation
-                || (local.generation == status.last_local_generation
-                    && status.local.as_ref() != Some(&local))
-            {
-                return Err(Error::Stale);
-            }
-            status.last_local_generation = local.generation;
-            status.local = Some(local);
-            Ok(())
-        })
-    }
     pub fn unbind(&self, registration: &Registration, local: &SessionId) -> Result<(), Error> {
-        self.update(registration, |status| {
-            if status.local.as_ref() != Some(local) {
-                return Err(Error::Stale);
-            }
-            status.local = None;
-            Ok(())
-        })
+        let mut registry = self.registry();
+        let change = registry.unbind(registration, &self::local(local))?;
+        self.publish(change);
+        Ok(())
     }
     pub fn disable(&self, registration: &Registration) -> Result<(), Error> {
-        self.update(registration, |status| {
-            status.enabled = false;
-            Ok(())
-        })
+        let mut registry = self.registry();
+        let change = registry.disable(registration)?;
+        self.publish(change);
+        Ok(())
     }
     /// Call only after the cloud adapter confirms deregistration. Failure leaves
     /// registration intact; delayed results cannot remove a successor.
     pub fn deregistered(&self, registration: &Registration) -> Result<(), Error> {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !state
-            .entries
-            .get(&registration.device)
-            .is_some_and(|status| status.registration == *registration)
-        {
-            return Err(Error::Stale);
-        }
-        state.entries.remove(&registration.device);
-        let _ = self
-            .0
-            .events
-            .send(Event::Deregistered(registration.clone()));
+        let mut registry = self.registry();
+        let change = registry.deregistered(registration)?;
+        self.publish(change);
         Ok(())
     }
     /// Token and exact local target must come from this cloud connection's
@@ -209,37 +158,17 @@ impl BridgeHandle {
         server: &ServerHandle,
         firmware: Option<&Relay>,
     ) -> Result<Receipt, Error> {
-        let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        let status = state
-            .entries
-            .get(&registration.device)
-            .filter(|status| status.registration == *registration)
-            .ok_or(Error::Stale)?;
-        if !status.enabled {
-            return Err(Error::Disabled);
-        }
-        if status.local.as_ref() != Some(local) {
-            return Err(Error::Stale);
-        }
+        let registry = self.registry();
+        // The order they always ran in: the binding, the live session and its transport, then
+        // the payload.
+        registry.bound(registration, &self::local(local))?;
         if !server.snapshot().contains(local) {
             return Err(Error::Offline);
         }
         if server.protocol(local) != Ok(rusthinq_server::Protocol::ThinQ1) {
             return Err(Error::Transport(Reject::WrongTransport));
         }
-        if payload.len() > self.0.max_payload {
-            return Err(Error::InvalidPayload);
-        }
-        let json: serde_json::Value =
-            serde_json::from_slice(payload).map_err(|_| Error::InvalidPayload)?;
-        if !json.is_object()
-            || json
-                .get("Header")
-                .and_then(|header| header.get("x-lgedm-deviceId"))
-                .is_some_and(|id| id.as_str() != Some(registration.device.as_str()))
-        {
-            return Err(Error::InvalidPayload);
-        }
+        let json = registry.thinq1_payload(registration, payload)?;
         // Evidence is from a validated cloud-adapter command, never local data.
         if let Some(firmware) = firmware {
             firmware

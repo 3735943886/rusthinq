@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = ["bridge", "scripting", "gui"]
-bridge = ["dep:rusthinq-bridge"]
+bridge = ["dep:rusthinq-bridge", "dep:rusthinq-cloud"]
 scripting = ["dep:rusthinq-scripting", "dep:notify", "rusthinq-runtime/scripting"]
 gui = []
 
@@ -23,6 +23,7 @@ rusthinq-protocol = { path = "../rusthinq-protocol" }
 rusthinq-lifecycle = { path = "../rusthinq-lifecycle" }
 rusthinq-runtime = { path = "../rusthinq-runtime" }
 rusthinq-bridge = { path = "../rusthinq-bridge", optional = true }
+rusthinq-cloud = { path = "../rusthinq-cloud", optional = true }
 rusthinq-scripting = { path = "../rusthinq-scripting", optional = true }
 tokio = { workspace = true, features = ["signal", "rt-multi-thread", "net", "io-util"] }
 serde_json.workspace = true

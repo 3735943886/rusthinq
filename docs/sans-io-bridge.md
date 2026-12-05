@@ -21,7 +21,7 @@ Across the workspace, after #139–#144:
 | Pairing material | `rusthinq-bridge/pairing.rs` | the OTP-encrypted certificate request, the stored material's checks | **Step 2 (done here)**; keys, RSA and X.509 stay with the host |
 | Account | `rusthinq-bridge/account.rs` | login state, token renewal timer, inventory | **Step 3 (done here)**: decisions in the core; commands, admission and the store stay with the host |
 | Bridge supervision | `rusthinq-app/cloud_devices.rs` (1,100 lines) | which appliance is bridged, reconnect backoff 1–60 s, owner and stale checks, pairing checkpoints | Step 4 |
-| Bridge registry | `rusthinq-bridge/devices.rs` | registration, bind and unbind to the appliance session, downlink routing | Step 4 |
+| Bridge registry | `rusthinq-bridge/devices.rs` | registration, bind and unbind to the appliance session, downlink routing | **Step 4 (done here)** |
 | Account notifications | `rusthinq-bridge/notifications.rs` | read-only MQTT subscription to account events | Step 5 |
 | Firmware relay | `rusthinq-bridge/passthrough.rs`, `firmware.rs` | HTTPS relay of firmware downloads; `firmware.rs` policy is already pure | `firmware.rs` moves as is; the relay stays a host job |
 | DNS | `rusthinq-bridge/resolver.rs` | DoH or plain DNS for LG hosts (0.1 `[bridge] dns`) | Host: a wasm host uses the platform's resolver. The wire encoding can move if a host needs it |
@@ -89,3 +89,22 @@ own tests on a clock the test holds.
   operation, the credential store and the published status: they are about tokio tasks sharing
   one account. A wasm host runs one command at a time and needs none of that.
 - `Renewal` no longer panics if a signed-in client had no expiry; it leaves the schedule alone.
+
+## Step 4 notes
+
+- `rusthinq_cloud::bridge::Registry`: registrations fenced by incarnation and generation, the
+  bind to one appliance session (`Local`: device and session generation), disable and
+  deregistration, and the ThinQ1 downlink checks (`bound`, then `thinq1_payload`). Each change
+  returns a `Change` for the host to publish.
+- `rusthinq_bridge::devices::BridgeHandle` keeps its API: the core behind a mutex, changes on a
+  broadcast channel, and the checks only a host can make (the appliance session is live and
+  ThinQ1, the firmware relay learns the command, the send itself) in the order they always ran.
+- `Reconnect`: 1 s doubling to a minute, back to 1 s after a session that reached Ready, a
+  failure logged only when it is news. `downlink` decides where an LG command goes: withheld (a
+  ThinQ2 `ack` for an appliance whose driver acks), the ThinQ1 registry, the ThinQ2 broker, not
+  delivered (not Ready), or the session ends (not JSON).
+- What stays with the host: the supervision task per appliance, its cancellation and stop, the
+  pairing checkpoints and the account-owner check against the live client, which are tokio
+  tasks watching each other.
+- Changed wording only: a ThinQ2 command that is not JSON now ends the session with
+  "LG message is not JSON" instead of serde's message.
