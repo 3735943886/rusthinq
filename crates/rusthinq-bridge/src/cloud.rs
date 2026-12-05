@@ -78,7 +78,7 @@ pub(crate) struct Host {
     epoch: tokio::time::Instant,
 }
 impl Host {
-    fn new() -> Result<Self, Error> {
+    pub(crate) fn new() -> Result<Self, Error> {
         let http = Http::builder()
             .https_only(true)
             .dns_resolver(crate::resolver::dns_resolver())

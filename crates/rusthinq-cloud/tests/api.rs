@@ -198,3 +198,29 @@ fn thinq2_pairing_encrypts_the_otp_envelopes_and_keeps_the_new_key() {
     assert_eq!(body["aliasPrefix"], "Kitchen");
     assert_eq!(body["ciphertext"], "AQID");
 }
+
+#[test]
+fn thinq1_setup_posts_to_the_stored_https_server() {
+    // A ThinQ1 material's HTTP server is an https URL; the daemon once refused every one.
+    let material = Material::ThinQ1 {
+        http_server: "https://kr.lgeaic.com:46030".into(),
+        rti_server: "kr.lgeaic.com:47878".into(),
+    };
+    material.check_structure().unwrap();
+    let mut host = Host::default();
+    host.replies.push_back((200, json!(null)));
+    let task = rusthinq_cloud::pairing::thinq1_setup(&material, "d", "M<1>", "201").unwrap();
+    assert_eq!(host.run(task), Ok(()));
+    let sent = &host.sent[0];
+    assert_eq!(
+        sent.url.as_str(),
+        "https://kr.lgeaic.com:46030/lgehadm/api/Device/TotalDeviceInfoSvc"
+    );
+    assert_eq!(sent.headers.get("x-lgedm-deviceid"), Some("d"));
+    assert!(sent.body.as_deref().unwrap().contains("<modelName>M&lt;1&gt;</modelName>"));
+    assert_eq!(sent.timeout, Some(Duration::from_secs(10)));
+    host.replies.push_back((500, json!(null)));
+    let task = rusthinq_cloud::pairing::thinq1_setup(&material, "d", "M", "201").unwrap();
+    assert_eq!(host.run(task), Err(Error::Http(500)));
+    assert!(rusthinq_cloud::pairing::thinq1_setup(&material, "", "M", "201").is_err());
+}

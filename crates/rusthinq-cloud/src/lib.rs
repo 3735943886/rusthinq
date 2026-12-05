@@ -11,4 +11,5 @@ pub mod bridge;
 pub mod effects;
 pub mod notifications;
 pub mod pairing;
+pub mod pairings;
 pub mod session;

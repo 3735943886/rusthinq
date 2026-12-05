@@ -1,228 +1,89 @@
-//! Durable pairing intent inventory. Callers run filesystem operations off I/O tasks.
+//! Durable pairing intent inventory: `rusthinq_cloud::pairings` in a checkpoint file, with the
+//! material's keys and certificates checked by OpenSSL. Callers run filesystem operations off
+//! I/O tasks.
 use rusthinq_bridge::pairing::{Material, Validate};
-use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io, path::Path};
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Owner {
-    pub device: String,
-    pub incarnation: u64,
-    pub account: String,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Attempt {
-    pub owner: Owner,
-    pub sequence: u64,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Record {
-    pub attempt: Attempt,
-    pub material: Option<Material>,
-    #[serde(default)]
-    pub enabled: bool,
-}
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Checkpoint {
-    schema: u8,
-    next: u64,
-    records: BTreeMap<String, Record>,
-}
+use rusthinq_cloud::pairings::{self as core, Pairings};
+pub use rusthinq_cloud::pairings::{Attempt, Owner, Record};
+use std::{io, path::Path};
 pub struct Store {
     file: crate::checkpoint::Checkpoint,
-    checkpoint: Checkpoint,
-    capacity: usize,
+    pairings: Pairings,
 }
 fn invalid() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "invalid pairing ownership checkpoint",
-    )
+    error(core::Error::Invalid)
 }
-fn owner(owner: &Owner) -> io::Result<()> {
-    if owner.incarnation == 0
-        || [&owner.device, &owner.account].iter().any(|value| {
-            value.is_empty() || value.len() > 256 || value.chars().any(char::is_control)
-        })
-    {
-        return Err(invalid());
-    }
-    Ok(())
+fn error(error: core::Error) -> io::Error {
+    let kind = match error {
+        core::Error::Invalid => io::ErrorKind::InvalidData,
+        core::Error::AlreadyOwned | core::Error::AlreadyCompleted => io::ErrorKind::AlreadyExists,
+        core::Error::Unconfirmed => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, error.to_string())
 }
 impl Store {
     pub fn open(path: &Path, capacity: usize) -> io::Result<Self> {
-        if capacity == 0 || capacity > 256 || path.file_name().is_none() {
+        if capacity == 0 || capacity > core::CAPACITY || path.file_name().is_none() {
             return Err(invalid());
         }
         let file = crate::checkpoint::Checkpoint::open(path)?;
-        let maximum = capacity * 262144 + 1024;
-        let checkpoint = match file.read(maximum)? {
+        let pairings = match file.read(core::max_bytes(capacity))? {
             Some(bytes) => {
-                let saved: Checkpoint = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-                if saved.schema != 1 || saved.records.len() > capacity {
-                    return Err(invalid());
-                }
-                for (id, record) in &saved.records {
-                    owner(&record.attempt.owner)?;
-                    if id != &record.attempt.owner.device
-                        || record.attempt.sequence == 0
-                        || record.attempt.sequence > saved.next
-                    {
-                        return Err(invalid());
-                    }
+                let pairings = Pairings::load(&bytes, capacity).map_err(error)?;
+                for record in pairings.records() {
                     if let Some(material) = &record.material {
                         material.validate_stored().map_err(|_| invalid())?;
                     }
                 }
-                saved
+                pairings
             }
-            None => Checkpoint {
-                schema: 1,
-                next: 0,
-                records: BTreeMap::new(),
-            },
+            None => Pairings::new(capacity).map_err(error)?,
         };
-        Ok(Self {
-            file,
-            checkpoint,
-            capacity,
-        })
+        Ok(Self { file, pairings })
     }
     pub fn snapshot(&self) -> Vec<Record> {
-        self.checkpoint.records.values().cloned().collect()
+        self.pairings.records()
     }
     /// Persist before the first remote pairing mutation. Unknown outcomes remain owned.
     /// An existing intent must be reconciled explicitly; it is never retried implicitly.
     pub fn begin(&mut self, ownership: Owner) -> io::Result<Attempt> {
-        owner(&ownership)?;
-        if self.checkpoint.records.contains_key(&ownership.device) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "pairing intent already owned",
-            ));
-        }
-        if self.checkpoint.records.len() == self.capacity {
-            return Err(invalid());
-        }
-        let mut next = self.checkpoint.clone();
-        next.next = next.next.checked_add(1).ok_or_else(invalid)?;
-        let attempt = Attempt {
-            owner: ownership,
-            sequence: next.next,
-        };
-        next.records.insert(
-            attempt.owner.device.clone(),
-            Record {
-                attempt: attempt.clone(),
-                material: None,
-                enabled: false,
-            },
-        );
-        self.commit(next)?;
+        let (commit, attempt) = self.pairings.begin(ownership).map_err(error)?;
+        self.commit(commit)?;
         Ok(attempt)
     }
     /// Account inventory has confirmed this registration. Import in one durable
     /// write, always disabled; an existing intent must never be overwritten.
     pub fn adopt(&mut self, ownership: Owner, material: Material) -> io::Result<()> {
-        owner(&ownership)?;
         material.validate_stored().map_err(|_| invalid())?;
-        if self.checkpoint.records.contains_key(&ownership.device) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "pairing intent already owned",
-            ));
-        }
-        if self.checkpoint.records.len() == self.capacity {
-            return Err(invalid());
-        }
-        let mut next = self.checkpoint.clone();
-        next.next = next.next.checked_add(1).ok_or_else(invalid)?;
-        let attempt = Attempt {
-            owner: ownership,
-            sequence: next.next,
-        };
-        next.records.insert(
-            attempt.owner.device.clone(),
-            Record {
-                attempt,
-                material: Some(material),
-                enabled: false,
-            },
-        );
-        self.commit(next)
+        let commit = self.pairings.adopt(ownership, material).map_err(error)?;
+        self.commit(commit)
     }
     pub fn complete(&mut self, attempt: &Attempt, material: Material) -> io::Result<()> {
         material.validate().map_err(|_| invalid())?;
-        self.current(attempt)?;
-        if self.checkpoint.records[&attempt.owner.device]
-            .material
-            .is_some()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "pairing attempt already completed",
-            ));
-        }
-        let mut next = self.checkpoint.clone();
-        next.records
-            .get_mut(&attempt.owner.device)
-            .ok_or_else(invalid)?
-            .material = Some(material);
-        self.commit(next)
+        let commit = self.pairings.complete(attempt, material).map_err(error)?;
+        self.commit(commit)
     }
     /// Durable enable intent is separate from remote registration ownership.
     pub fn set_enabled(&mut self, attempt: &Attempt, enabled: bool) -> io::Result<()> {
-        self.current(attempt)?;
-        if enabled
-            && self.checkpoint.records[&attempt.owner.device]
-                .material
-                .is_none()
-        {
-            return Err(invalid());
-        }
-        let mut next = self.checkpoint.clone();
-        next.records
-            .get_mut(&attempt.owner.device)
-            .ok_or_else(invalid)?
-            .enabled = enabled;
-        self.commit(next)
+        let commit = self.pairings.set_enabled(attempt, enabled).map_err(error)?;
+        self.commit(commit)
     }
     /// Call only once the cloud no longer has the device; failure preserves cleanup ownership.
     pub fn remove_confirmed(&mut self, attempt: &Attempt, confirmed: bool) -> io::Result<()> {
-        self.current(attempt)?;
-        if !confirmed {
-            return Err(io::Error::other("remote pairing removal unconfirmed"));
-        }
-        let mut next = self.checkpoint.clone();
-        next.records.remove(&attempt.owner.device);
-        self.commit(next)
+        let commit = self
+            .pairings
+            .remove_confirmed(attempt, confirmed)
+            .map_err(error)?;
+        self.commit(commit)
     }
-    fn current(&self, attempt: &Attempt) -> io::Result<()> {
-        if !self
-            .checkpoint
-            .records
-            .get(&attempt.owner.device)
-            .is_some_and(|record| record.attempt == *attempt)
-        {
-            return Err(invalid());
-        }
-        Ok(())
-    }
-    fn commit(&mut self, next: Checkpoint) -> io::Result<()> {
+    fn commit(&mut self, commit: core::Commit) -> io::Result<()> {
         self.file
             .ensure_ready("pairing checkpoint uncertain; reopen required")?;
-        let bytes = serde_json::to_vec(&next).map_err(|_| invalid())?;
-        if bytes.len() > self.capacity * 262144 + 1024 {
-            return Err(invalid());
-        }
         self.file.replace(
-            &bytes,
+            commit.bytes(),
             ".pairing-",
             "pairing checkpoint uncertain; reopen required",
         )?;
-        self.checkpoint = next;
+        self.pairings.apply(commit);
         Ok(())
     }
 }

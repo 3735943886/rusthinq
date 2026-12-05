@@ -116,6 +116,63 @@ impl Material {
         Ok(())
     }
 }
+/// Before each ThinQ1 RTI connection: subscribe the appliance to LG's time sync. Registers
+/// nothing, so it is safe to repeat. Only a 2xx matters; the body is not read.
+pub fn thinq1_setup(
+    material: &Material,
+    device: &str,
+    model: &str,
+    device_type: &str,
+) -> Result<crate::effects::Task<Result<(), Error>>, Error> {
+    let Material::ThinQ1 { http_server, .. } = material else {
+        return Err(Error::InvalidInput);
+    };
+    if [device, model, device_type]
+        .iter()
+        .any(|s| s.is_empty() || s.len() > 256 || s.chars().any(char::is_control))
+    {
+        return Err(Error::InvalidInput);
+    }
+    let mut url = endpoint(http_server).map_err(|_| Error::InvalidInput)?;
+    url.set_path("/lgehadm/api/Device/TotalDeviceInfoSvc");
+    let model = model
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;");
+    let mut headers = Headers::default();
+    for (name, value) in [
+        ("accept", "text/xml"),
+        ("content-type", "text/xml;charset=utf-8"),
+        ("x-lgedm-userid", "lgehadmUser"),
+        (
+            "x-lgedm-password",
+            "bxLoLAZ+rp3oJDbEzRuIfAG4YumeqwWM9l6uUH6TupQ=",
+        ),
+        ("x-lgedm-deviceid", device),
+        ("x-lgedm-devicetype", device_type),
+    ] {
+        headers.insert(name, value)?;
+    }
+    let request = Request {
+        step: "thinq1_setup",
+        method: Method::Post,
+        url,
+        headers,
+        body: Some(format!(
+            "<lgedmRoot><countryCode>WW</countryCode><modelName>{model}</modelName><itemList><item>THINQ_TIME_SYNC_URI</item><elementList><elementCode>pushDetailYn</elementCode><elementValue>Y</elementValue></elementList></itemList></lgedmRoot>"
+        )),
+        timeout: Some(Duration::from_secs(10)),
+    };
+    Ok(crate::effects::Task::new(move |io| async move {
+        let response = io.send(request).await?;
+        if !(200..300).contains(&response.status) {
+            return Err(Error::Http(response.status));
+        }
+        Ok(())
+    }))
+}
 /// A new key, its CSR and the OTP envelopes.
 #[doc(hidden)]
 pub struct Crypto {
