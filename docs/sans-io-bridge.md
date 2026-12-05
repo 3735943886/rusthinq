@@ -22,7 +22,7 @@ Across the workspace, after #139–#144:
 | Account | `rusthinq-bridge/account.rs` | login state, token renewal timer, inventory | **Step 3 (done here)**: decisions in the core; commands, admission and the store stay with the host |
 | Bridge supervision | `rusthinq-app/cloud_devices.rs` (1,100 lines) | which appliance is bridged, reconnect backoff 1–60 s, owner and stale checks, pairing checkpoints | Step 4 |
 | Bridge registry | `rusthinq-bridge/devices.rs` | registration, bind and unbind to the appliance session, downlink routing | **Step 4 (done here)** |
-| Account notifications | `rusthinq-bridge/notifications.rs` | read-only MQTT subscription to account events | Step 5 |
+| Account notifications | `rusthinq-bridge/notifications.rs` | read-only MQTT subscription to account events | **Step 5 (done here)**; the RSA identity stays with the host |
 | Firmware relay | `rusthinq-bridge/passthrough.rs`, `firmware.rs` | HTTPS relay of firmware downloads; `firmware.rs` policy is already pure | `firmware.rs` moves as is; the relay stays a host job |
 | DNS | `rusthinq-bridge/resolver.rs` | DoH or plain DNS for LG hosts (0.1 `[bridge] dns`) | Host: a wasm host uses the platform's resolver. The wire encoding can move if a host needs it |
 | Outbound TLS | `rusthinq-bridge/transport.rs` | client certificate TLS to LG, ThinQ1 TLS profile | Host |
@@ -108,3 +108,17 @@ own tests on a clock the test holds.
   tasks watching each other.
 - Changed wording only: a ThinQ2 command that is not JSON now ends the session with
   "LG message is not JSON" instead of serde's message.
+
+## Step 5 notes
+
+- `rusthinq_cloud::notifications::Observer`: the read-only subscription's handshake (15 s),
+  QoS 0/1 delivery with its PUBACK after the notification, PINGREQ every 25 s and a minute's
+  read deadline. The daemon's `notifications::run` drives it; the RSA key and CSR stay in
+  OpenSSL.
+- The wasm module offers every core: `cloud_*` (sessions, flows, renewal, reconnect, routing),
+  `bridge_*` (the registry) and `notify_*`, described in `rusthinq-wasm/src/cloud.rs`. A flow's
+  effects go out as JSON and come back as answers; `effects::Task::map` lets the module keep
+  flows of different results side by side. Native tests drive the ABI as a host would.
+- Not done: a JS module that answers the effects from Node (`fetch` for HTTPS, `crypto` for
+  keys and RSA, `tls` with the pairing certificate for the session). That belongs with the first
+  wasm host that bridges.

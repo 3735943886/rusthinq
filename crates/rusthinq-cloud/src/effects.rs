@@ -184,6 +184,17 @@ impl<T> Task<T> {
         }
     }
 }
+impl<T: Send + 'static> Task<T> {
+    /// The same flow, its result passed through `f`: a host that keeps flows of different
+    /// results side by side gives them one type.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U + Send + 'static) -> Task<U> {
+        let flow = self.flow;
+        Task {
+            io: self.io,
+            flow: Box::pin(async move { f(flow.await) }),
+        }
+    }
+}
 /// Runs `task` inside another flow, passing its effects through to that flow's host. `None` if
 /// it stalled.
 pub(crate) async fn run_inline<T>(io: &Io, mut task: Task<T>) -> Option<T> {

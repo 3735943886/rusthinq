@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 
 mod broker;
 mod certificates;
+mod cloud;
 mod https;
 mod runtime;
 
@@ -42,6 +43,7 @@ pub struct Engine {
     devices: BTreeMap<String, Host>,
     broker: broker::Broker,
     runtime: runtime::Slot,
+    cloud: cloud::Cloud,
 }
 impl Default for Engine {
     fn default() -> Self {
@@ -55,6 +57,7 @@ impl Default for Engine {
             devices: BTreeMap::new(),
             broker: broker::Broker::default(),
             runtime: runtime::Slot::default(),
+            cloud: cloud::Cloud::default(),
         }
     }
 }
@@ -199,6 +202,13 @@ fn outputs(outputs: &[Output]) -> Value {
 ///
 /// HTTPS (ThinQ2 provisioning, ThinQ1 XML): `https_head`, `https_body` and `https_signed`. See
 /// `https.rs` and `js/https.mjs`, which serves them.
+///
+/// The LG bridge (`rusthinq-cloud`): cloud sessions (`cloud_open`, `cloud_feed`, `cloud_tick`,
+/// `cloud_delivered`, `cloud_uplink`, `cloud_eof`, `cloud_close`), the HTTP API as flows whose
+/// effects the host answers (`cloud_client`, `cloud_client_status`, `cloud_logout`,
+/// `cloud_flow`, `cloud_resume`, `cloud_code`, `cloud_renewal`), reconnecting and routing
+/// (`cloud_ended`, `cloud_delay`, `cloud_forget`, `cloud_route`), the registry (`bridge_*`) and
+/// account notifications (`notify_*`). See `cloud.rs`.
 pub fn handle(engine: &mut Engine, request: &str) -> String {
     let response = serde_json::from_str::<Value>(request)
         .map_err(|error| invalid(format!("not JSON: {error}")))
@@ -288,6 +298,7 @@ fn dispatch(engine: &mut Engine, request: &Map<String, Value>) -> Result<Value, 
             .or_else(|| broker::dispatch(&mut engine.broker, other, request))
             .or_else(|| certificates::dispatch(other, request))
             .or_else(|| https::dispatch(other, request))
+            .or_else(|| cloud::dispatch(&mut engine.cloud, other, request))
             .unwrap_or_else(|| Err(invalid(format!("unknown op `{other}`")))),
     }
 }

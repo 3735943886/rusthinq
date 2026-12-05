@@ -1,21 +1,22 @@
 //! Which appliance is bridged and how its traffic is routed: the registration registry fenced
 //! by incarnation and local session generation, the reconnect policy, and which messages go
 //! which way. Tasks, the appliance broker and delivery are the host's.
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
 
 /// A local appliance session: the device and the generation of its connection.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Local {
     pub device: String,
     pub generation: u64,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Registration {
     pub device: String,
     pub incarnation: u64,
     pub generation: u64,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub registration: Registration,
     pub enabled: bool,

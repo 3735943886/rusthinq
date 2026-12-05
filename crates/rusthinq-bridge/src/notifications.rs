@@ -7,13 +7,13 @@ use openssl::{
     x509::{X509NameBuilder, X509Req},
 };
 pub use rusthinq_cloud::api::Subscription;
-use rusthinq_protocol::mqtt;
+use rusthinq_cloud::notifications::{self as core, Observer, Output};
 use serde_json::{Value, json};
 use std::{io, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, watch},
-    time::{interval, timeout},
+    time::{Instant, sleep_until, timeout},
 };
 pub fn identity() -> Result<(String, String), Error> {
     let key = PKey::from_rsa(Rsa::generate(2048).map_err(|_| Error::Crypto)?)
@@ -36,38 +36,25 @@ pub fn identity() -> Result<(String, String), Error> {
             .map_err(|_| Error::Crypto)?,
     ))
 }
-const MAX: usize = 65536;
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         "invalid notification MQTT response",
     )
 }
-async fn read<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Vec<u8>> {
-    let mut bytes = vec![stream.read_u8().await?];
-    let length = loop {
-        bytes.push(stream.read_u8().await?);
-        if let Some(length) = mqtt::length(&bytes, MAX).map_err(|_| invalid())? {
-            break length;
-        }
+fn error(error: core::Error) -> io::Error {
+    let kind = match error.kind {
+        core::Kind::Invalid => io::ErrorKind::InvalidData,
+        core::Kind::TimedOut => io::ErrorKind::TimedOut,
     };
-    let prefix = bytes.len();
-    bytes.resize(length, 0);
-    stream.read_exact(&mut bytes[prefix..]).await?;
-    Ok(bytes)
+    io::Error::new(kind, error.message)
 }
 async fn write<S: AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) -> io::Result<()> {
     timeout(Duration::from_secs(10), stream.write_all(bytes))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "notification write timed out"))?
 }
-fn string(body: &mut Vec<u8>, value: &str) -> io::Result<()> {
-    let length: u16 = value.len().try_into().map_err(|_| invalid())?;
-    body.extend_from_slice(&length.to_be_bytes());
-    body.extend_from_slice(value.as_bytes());
-    Ok(())
-}
-/// Bounded handshake, QoS0/1 notification delivery and keepalive. Owner cancels/joins.
+/// Drive `rusthinq_cloud::notifications::Observer` on a stream. Owner cancels/joins.
 pub async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     client_id: &str,
@@ -78,98 +65,58 @@ pub async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     if *stop.borrow() {
         return Ok(());
     }
-    if client_id.is_empty()
-        || client_id.len() > 128
-        || filters.is_empty()
-        || filters.len() > 64
-        || filters.iter().any(|s| !mqtt::valid_filter(s))
-    {
-        return Err(invalid());
-    }
-    let mut connect = vec![0, 4, b'M', b'Q', b'T', b'T', 4, 2, 0, 60];
-    string(&mut connect, client_id)?;
-    let handshake = async {
-        write(
-            &mut stream,
-            &mqtt::frame(0x10, &connect, MAX).map_err(|_| invalid())?,
-        )
-        .await?;
-        if read(&mut stream).await? != [0x20, 2, 0, 0] {
-            return Err(invalid());
+    let epoch = Instant::now();
+    let (mut observer, connect) =
+        Observer::start(client_id, filters, epoch.elapsed()).map_err(error)?;
+    let mut outputs = vec![Output::Write(connect)];
+    let mut buffer = [0; 4096];
+    loop {
+        for output in outputs.drain(..) {
+            match output {
+                Output::Write(bytes) => write(&mut stream, &bytes).await?,
+                Output::Ready => events
+                    .try_send(json!({"type":"ready"}))
+                    .map_err(|_| invalid())?,
+                Output::Notification(event) => events.try_send(event).map_err(|_| {
+                    io::Error::new(io::ErrorKind::WouldBlock, "notification consumer exceeded")
+                })?,
+            }
         }
-        let mut body = vec![0, 1];
-        for filter in filters {
-            string(&mut body, filter)?;
-            body.push(1);
-        }
-        write(
-            &mut stream,
-            &mqtt::frame(0x82, &body, MAX).map_err(|_| invalid())?,
-        )
-        .await?;
-        let response = read(&mut stream).await?;
-        let offset = 1
-            + response[1..]
-                .iter()
-                .position(|b| b & 128 == 0)
-                .ok_or_else(invalid)?
-            + 1;
-        if response[0] != 0x90
-            || response.get(offset..offset + 2) != Some(&[0, 1])
-            || response.len() != offset + 2 + filters.len()
-            || response[offset + 2..].iter().any(|q| *q > 1)
-        {
-            return Err(invalid());
-        }
-        Ok(())
-    };
-    tokio::select! {_=stop.changed()=>return Ok(()),result=timeout(Duration::from_secs(15),handshake)=>result.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"notification handshake timed out"))??};
-    events
-        .try_send(json!({"type":"ready"}))
-        .map_err(|_| invalid())?;
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let mut ping = interval(Duration::from_secs(25));
-    ping.tick().await;
-    while !*stop.borrow() {
-        let reading = timeout(Duration::from_secs(60), read(&mut reader));
-        tokio::pin!(reading);
-        let packet = loop {
-            tokio::select! {biased;_ = stop.changed()=>return Ok(()),result=&mut reading=>break result.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"notification read timed out"))??,_=ping.tick()=>write(&mut writer,&[0xc0,0]).await?}
-        };
-        if packet == [0xd0, 0] {
-            continue;
-        }
-        let mqtt::Packet::Publish {
-            topic,
-            payload,
-            id,
-            qos,
-            duplicate,
-        } = mqtt::decode(&packet, MAX).map_err(|_| invalid())?
-        else {
-            return Err(invalid());
-        };
-        if qos > 1 || !filters.iter().any(|filter| mqtt::matches(filter, &topic)) {
-            return Err(invalid());
-        }
-        let raw = String::from_utf8(payload).map_err(|_| invalid())?;
-        let value = serde_json::from_str::<Value>(&raw).ok();
-        events
-            .try_send(json!({"topic":topic,"raw":raw,"payload":value,"duplicate":duplicate}))
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::WouldBlock, "notification consumer exceeded")
-            })?;
-        if let Some(id) = id {
-            let [a, b] = id.to_be_bytes();
-            write(&mut writer, &[0x40, 2, a, b]).await?;
+        let deadline = epoch + observer.next_deadline();
+        tokio::select! {
+            biased;
+            _ = stop.changed() => return Ok(()),
+            read = stream.read(&mut buffer) => match read? {
+                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+                n => outputs = observer.feed(&buffer[..n], epoch.elapsed()).map_err(error)?,
+            },
+            _ = sleep_until(deadline) => outputs = observer.tick(epoch.elapsed()).map_err(error)?,
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusthinq_protocol::mqtt;
+    const MAX: usize = 65536;
+    async fn read<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![stream.read_u8().await?];
+        let length = loop {
+            bytes.push(stream.read_u8().await?);
+            if let Some(length) = mqtt::length(&bytes, MAX).map_err(|_| invalid())? {
+                break length;
+            }
+        };
+        let prefix = bytes.len();
+        bytes.resize(length, 0);
+        stream.read_exact(&mut bytes[prefix..]).await?;
+        Ok(bytes)
+    }
+    fn string(body: &mut Vec<u8>, value: &str) {
+        body.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        body.extend_from_slice(value.as_bytes());
+    }
     #[tokio::test]
     async fn observer_subscribes_without_provisioning_and_acknowledges_notifications() {
         let (client, mut server) = tokio::io::duplex(8192);
@@ -195,7 +142,7 @@ mod tests {
         server.write_all(&[0x90, 3, 0, 1, 1]).await.unwrap();
         assert_eq!(rx.recv().await.unwrap()["type"], "ready");
         let mut body = Vec::new();
-        string(&mut body, "account/d/state").unwrap();
+        string(&mut body, "account/d/state");
         body.extend_from_slice(&7u16.to_be_bytes());
         body.extend_from_slice(br#"{"deviceId":"d","power":true}"#);
         server
