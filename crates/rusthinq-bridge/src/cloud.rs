@@ -289,6 +289,22 @@ impl Client {
     pub async fn authenticate(&mut self, refresh: &str) -> Result<(), Error> {
         self.mutate(self.core.authenticate(refresh.into())).await
     }
+    /// Exchange the code from LG's callback and sign in with the token. `now_ms` is the wall
+    /// clock the token's lifetime starts at.
+    pub async fn complete_sign_in(
+        &mut self,
+        code: String,
+        now_ms: u64,
+    ) -> Result<Token, rusthinq_cloud::account::Error> {
+        let task = rusthinq_cloud::account::complete(self.core.clone(), code, now_ms);
+        let (core, result) = self
+            .host
+            .run(task)
+            .await
+            .map_err(rusthinq_cloud::account::Error::Remote)?;
+        self.core = core;
+        result
+    }
     pub fn country(&self) -> &str {
         self.core.country()
     }

@@ -184,3 +184,15 @@ impl<T> Task<T> {
         }
     }
 }
+/// Runs `task` inside another flow, passing its effects through to that flow's host. `None` if
+/// it stalled.
+pub(crate) async fn run_inline<T>(io: &Io, mut task: Task<T>) -> Option<T> {
+    let mut answer = None;
+    loop {
+        match task.resume(answer.take()) {
+            Step::Done(value) => return Some(value),
+            Step::Stalled => return None,
+            Step::Effect(effect) => answer = Some(io.effect(effect).await),
+        }
+    }
+}

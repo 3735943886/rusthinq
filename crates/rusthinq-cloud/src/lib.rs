@@ -5,6 +5,7 @@
 //! `docs/sans-io-bridge.md`. `rusthinq-bridge` is the daemon's host.
 //!
 //! Flows log through `tracing`, which records nothing until a host installs a subscriber.
+pub mod account;
 pub mod api;
 pub mod effects;
 pub mod pairing;

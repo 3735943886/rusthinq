@@ -19,7 +19,7 @@ Across the workspace, after #139–#144:
 | LG cloud session | `rusthinq-bridge/session.rs` | ThinQ2 MQTT client to LG and ThinQ1 RTI session, per bridged appliance | **Step 1 (done here)** |
 | LG HTTP API | `rusthinq-bridge/cloud.rs` (1,800 lines) | gateway, sign-in URL, token exchange and refresh, device list, removal, certificate OTP, pairing, notification subscription | **Step 2 (done here)** |
 | Pairing material | `rusthinq-bridge/pairing.rs` | the OTP-encrypted certificate request, the stored material's checks | **Step 2 (done here)**; keys, RSA and X.509 stay with the host |
-| Account | `rusthinq-bridge/account.rs` | login state, token renewal timer, inventory | Step 3 |
+| Account | `rusthinq-bridge/account.rs` | login state, token renewal timer, inventory | **Step 3 (done here)**: decisions in the core; commands, admission and the store stay with the host |
 | Bridge supervision | `rusthinq-app/cloud_devices.rs` (1,100 lines) | which appliance is bridged, reconnect backoff 1–60 s, owner and stale checks, pairing checkpoints | Step 4 |
 | Bridge registry | `rusthinq-bridge/devices.rs` | registration, bind and unbind to the appliance session, downlink routing | Step 4 |
 | Account notifications | `rusthinq-bridge/notifications.rs` | read-only MQTT subscription to account events | Step 5 |
@@ -77,3 +77,15 @@ own tests on a clock the test holds.
 - A flow that changes the account (`sign_in_url`, `exchange_code`, `authenticate`) runs on a copy
   of the client and returns the copy: a discovered gateway is kept, a new account only when the
   whole sign-in succeeded, as before.
+
+## Step 3 notes
+
+- `rusthinq_cloud::account`: the callback code check, the failure classes (credentials refused,
+  LG or the network failing, request refused), the renewal schedule on the host's clock (a tenth
+  of the lifetime early, at most a minute; transient failures back off to 5 min, refusals from
+  5 min to the token's lifetime, local errors stop) and the sign-in completion flow (exchange the
+  code, then sign in with the token).
+- The daemon keeps its command queue, the logout priority and epochs, cancellation of an owned
+  operation, the credential store and the published status: they are about tokio tasks sharing
+  one account. A wasm host runs one command at a time and needs none of that.
+- `Renewal` no longer panics if a signed-in client had no expiry; it leaves the schedule alone.
