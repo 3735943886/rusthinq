@@ -43,6 +43,23 @@ impl Store {
     pub fn snapshot(&self) -> Vec<Record> {
         self.pairings.records()
     }
+    /// What is stored, as the bridge loads it.
+    pub fn bytes(&self) -> Vec<u8> {
+        self.pairings.bytes()
+    }
+    /// Replace what is stored with what the bridge decided, atomically and durably.
+    pub fn replace(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let pairings = Pairings::load(bytes, self.pairings.capacity()).map_err(error)?;
+        self.file
+            .ensure_ready("pairing checkpoint uncertain; reopen required")?;
+        self.file.replace(
+            bytes,
+            ".pairing-",
+            "pairing checkpoint uncertain; reopen required",
+        )?;
+        self.pairings = pairings;
+        Ok(())
+    }
     /// Persist before the first remote pairing mutation. Unknown outcomes remain owned.
     /// An existing intent must be reconciled explicitly; it is never retried implicitly.
     pub fn begin(&mut self, ownership: Owner) -> io::Result<Attempt> {

@@ -29,15 +29,14 @@ async fn unauthenticated_or_stale_adoption_never_persists_and_shutdown_releases_
         .unwrap();
     let server = Server::new(Default::default()).unwrap();
     let runtime = Runtime::new(storage, server.handle(), Duration::ZERO, 32).unwrap();
-    let (account, _account_runtime) =
-        rusthinq_app::cloud_account::open(dir.path().join("account.json"))
-            .await
-            .unwrap();
+    let (_, account) = rusthinq_app::cloud_account::open(dir.path().join("account.json"))
+        .await
+        .unwrap();
     let broker = mqtt::Broker::sharing(server.handle(), Arc::new(mqtt::SystemClock));
     let relay = Relay::new(Default::default(), Arc::new(HttpsConnector)).unwrap();
-    let (handle, cloud, registry) = cloud_devices::Runtime::open(
+    let (handle, cloud) = cloud_devices::Runtime::open(
         path.clone(),
-        account.clone(),
+        account,
         runtime.handle(),
         server.handle(),
         broker.handle(),
@@ -57,10 +56,9 @@ async fn unauthenticated_or_stale_adoption_never_persists_and_shutdown_releases_
             .await
             .unwrap()
             .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
+        assert_eq!(error.kind, "not_signed_in");
         assert!(!path.exists());
         assert!(handle.snapshot().is_empty());
-        assert!(registry.snapshot().is_empty());
     }
     stop.send_replace(true);
     tokio::time::timeout(Duration::from_secs(3), task)
@@ -83,7 +81,11 @@ async fn unauthenticated_or_stale_adoption_never_persists_and_shutdown_releases_
         )
         .unwrap();
     drop(imported);
-    let (restored, cloud, registry) = cloud_devices::Runtime::open(
+    // The account runs with the bridge: a new one for the new bridge.
+    let (_, account) = rusthinq_app::cloud_account::open(dir.path().join("account.json"))
+        .await
+        .unwrap();
+    let (restored, cloud) = cloud_devices::Runtime::open(
         path.clone(),
         account,
         runtime.handle(),
@@ -116,9 +118,8 @@ async fn unauthenticated_or_stale_adoption_never_persists_and_shutdown_releases_
         })
         .await
         .unwrap();
-    assert_eq!(registry.snapshot().len(), 1);
-    assert!(!registry.snapshot()[0].enabled);
-    assert!(registry.snapshot()[0].local.is_none());
+    assert!(!restored.snapshot()[0].enabled);
+    assert!(!restored.snapshot()[0].connected);
     stop.send_replace(true);
     tokio::time::timeout(Duration::from_secs(3), task)
         .await

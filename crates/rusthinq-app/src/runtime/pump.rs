@@ -74,8 +74,6 @@ struct Daemon {
     bridge: Option<Bridge>,
     #[cfg(feature = "bridge")]
     firmware: Option<rusthinq_bridge::passthrough::Relay>,
-    #[cfg(feature = "bridge")]
-    registrations: BTreeMap<String, Registration>,
     #[cfg(feature = "scripting")]
     scripts: Scripts,
 }
@@ -177,7 +175,6 @@ impl Host for Daemon {
         #[cfg(feature = "bridge")]
         match &event {
             Event::Lifecycle(Action::Removed { id, .. }) => {
-                self.registrations.remove(id);
                 locked(&self.shared.cloud_deploy).remove(id);
             }
             Event::Transport(TransportEvent::Ready(id, deploy)) => {
@@ -320,42 +317,10 @@ impl Host for Daemon {
     }
     #[cfg(feature = "bridge")]
     fn quiesce(&mut self, id: &str, incarnation: Option<u64>) -> Result<bool, String> {
-        let cloud = locked(&self.shared.cloud_devices).clone();
-        if cloud.is_some_and(|handle| {
-            handle
-                .snapshot()
-                .iter()
-                .any(|status| status.device == id && !status.paired)
-        }) {
-            return Err("pending pairing outcome; unpair before forget".into());
+        match &self.bridge {
+            Some(bridge) => bridge.removal.quiesce(id, incarnation),
+            None => Ok(false),
         }
-        if let Some(bridge) = &self.bridge
-            && let Some(status) = bridge
-                .handle
-                .snapshot()
-                .into_iter()
-                .find(|status| status.registration.device == id)
-        {
-            if incarnation != Some(status.registration.incarnation) {
-                return Err("bridge incarnation conflicts with lifecycle".into());
-            }
-            if self
-                .registrations
-                .get(id)
-                .is_some_and(|captured| *captured != status.registration)
-            {
-                return Err("bridge registration changed during removal".into());
-            }
-            // Disabled registrations still require remote deregistration.
-            bridge
-                .handle
-                .disable(&status.registration)
-                .map_err(|error| format!("bridge quiesce: {error:?}"))?;
-            self.registrations
-                .entry(id.into())
-                .or_insert(status.registration);
-        }
-        Ok(self.registrations.contains_key(id))
     }
     #[cfg(feature = "bridge")]
     fn ready(&mut self, _: &SessionId, deploy: &serde_json::Value) -> Result<(), String> {
@@ -374,25 +339,14 @@ impl Daemon {
     }
     #[cfg(feature = "bridge")]
     fn deregister(&mut self, step: StepId) -> Result<(), Refused> {
-        let (Some(bridge), Some(registration)) =
-            (&self.bridge, self.registrations.get(&step.id).cloned())
-        else {
+        let Some(bridge) = &self.bridge else {
             return Err(Refused::Other("no captured bridge registration".into()));
         };
-        let handle = bridge.handle.clone();
-        let adapter = bridge.deregistration.clone();
+        let deregistered = bridge.removal.deregister(step.id.clone());
         let deadline = bridge.deadline;
         self.steps.spawn(async move {
-            let result = match tokio::time::timeout(
-                deadline,
-                adapter.deregister(registration.clone()),
-            )
-            .await
-            {
-                Ok(Ok(())) => handle
-                    .deregistered(&registration)
-                    .map_err(|error| format!("deregistration confirmation: {error:?}")),
-                Ok(Err(error)) => Err(error.to_string()),
+            let result = match tokio::time::timeout(deadline, deregistered).await {
+                Ok(result) => result,
                 Err(_) => Err("deregistration timed out; remote outcome unknown".into()),
             };
             core::Input::Step { step, result }
@@ -820,8 +774,6 @@ impl Runtime {
             bridge: self.bridge.take(),
             #[cfg(feature = "bridge")]
             firmware: self.firmware.take(),
-            #[cfg(feature = "bridge")]
-            registrations: BTreeMap::new(),
             #[cfg(feature = "scripting")]
             scripts: Scripts {
                 tasks: self.scripts.take().map_or_else(

@@ -1,9 +1,10 @@
-//! The daemon's account owner: commands, their admission and cancellation, the credential
-//! store and the renewal timer. What is decided (the callback code, failure classes, when to
-//! renew, sign-in) is `rusthinq_cloud::account`'s.
-use crate::cloud::Client;
+//! The daemon's account: commands and their admission, and what is published of it (status,
+//! the signed-in client, the logout epoch, the account's inventory). The account itself runs
+//! in the bridge, `rusthinq_cloud::link`, which [`crate::host`] drives: sign-in, renewal and
+//! credential storage happen there, as `rusthinq_cloud::account` decides.
+use crate::cloud::{Client, Host};
 pub use rusthinq_cloud::account::{Credentials, Error};
-use rusthinq_cloud::account::{Renewal, classify as remote, code};
+use rusthinq_cloud::{account::code, link};
 use serde::Serialize;
 use std::{
     io,
@@ -18,7 +19,7 @@ pub trait CredentialStore: Send + Sync {
         credentials: Option<Credentials>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + '_>>;
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     pub logged_in: bool,
@@ -29,16 +30,49 @@ pub struct Status {
     #[serde(skip)]
     expires: Option<tokio::time::Instant>,
 }
-enum Action {
+impl Status {
+    /// The bridge's account status; `expires` when the signed-in token ends.
+    pub(crate) fn from_link(
+        status: link::AccountStatus,
+        expires: Option<tokio::time::Instant>,
+    ) -> Self {
+        Self {
+            logged_in: status.logged_in,
+            stored: status.stored,
+            country: status.country,
+            busy: status.busy,
+            error: status.error,
+            expires,
+        }
+    }
+    pub(crate) fn stopped(mut self) -> Self {
+        self.logged_in = false;
+        self.busy = false;
+        self.error = Some("Stopped".into());
+        self.expires = None;
+        self
+    }
+}
+pub(crate) enum Action {
     Login(String),
     Complete(String),
     Refresh,
     Logout,
 }
-struct Command {
-    action: Action,
-    epoch: u64,
-    result: oneshot::Sender<Result<serde_json::Value, Error>>,
+impl Action {
+    pub(crate) fn command(self) -> link::Command {
+        match self {
+            Self::Login(country) => link::Command::Login { country },
+            Self::Complete(url) => link::Command::Complete { url },
+            Self::Refresh => link::Command::Refresh,
+            Self::Logout => link::Command::Logout,
+        }
+    }
+}
+pub(crate) struct Command {
+    pub(crate) action: Action,
+    pub(crate) epoch: u64,
+    pub(crate) result: oneshot::Sender<Result<serde_json::Value, Error>>,
 }
 struct Admission {
     commands: mpsc::Sender<Command>,
@@ -53,17 +87,19 @@ pub struct Handle {
     client: watch::Receiver<Option<Arc<Client>>>,
     inventory: Arc<watch::Sender<Option<(String, u64, serde_json::Value)>>>,
 }
-type ClientFactory = Arc<dyn Fn(&str) -> Result<Client, crate::cloud::Error> + Send + Sync>;
+/// The account's side of the bridge host: its commands, store and publications. The host
+/// takes it ([`crate::host::run`]); [`Runtime::run`] runs one without appliances.
 pub struct Runtime {
-    store: Arc<dyn CredentialStore>,
-    factory: ClientFactory,
-    commands: mpsc::Receiver<Command>,
-    logout: mpsc::Receiver<Command>,
-    epoch: watch::Receiver<u64>,
-    status: watch::Sender<Status>,
-    client: watch::Sender<Option<Arc<Client>>>,
+    pub(crate) store: Arc<dyn CredentialStore>,
+    pub(crate) effects: Host,
+    pub(crate) gateway: Option<String>,
+    pub(crate) commands: mpsc::Receiver<Command>,
+    pub(crate) logout: mpsc::Receiver<Command>,
+    pub(crate) status: watch::Sender<Status>,
+    pub(crate) handle: Handle,
 }
-pub fn new(store: Arc<dyn CredentialStore>) -> (Handle, Runtime) {
+pub fn new(store: Arc<dyn CredentialStore>) -> io::Result<(Handle, Runtime)> {
+    let effects = Host::new().map_err(|error| io::Error::other(format!("LG client: {error:?}")))?;
     let credentials = store.credentials();
     let status = Status {
         logged_in: false,
@@ -78,30 +114,72 @@ pub fn new(store: Arc<dyn CredentialStore>) -> (Handle, Runtime) {
     let (commands, received) = mpsc::channel(8);
     let (logout, urgent) = mpsc::channel(1);
     let (epoch, cancelled) = watch::channel(0);
-    (
-        Handle {
-            admission: Arc::new(Mutex::new(Admission {
-                commands,
-                logout,
-                epoch,
-                client: client.clone(),
-            })),
-            status: watched,
-            client: clients,
-            inventory: Arc::new(watch::channel(None).0),
-        },
+    drop(cancelled);
+    let handle = Handle {
+        admission: Arc::new(Mutex::new(Admission {
+            commands,
+            logout,
+            epoch,
+            client,
+        })),
+        status: watched,
+        client: clients,
+        inventory: Arc::new(watch::channel(None).0),
+    };
+    Ok((
+        handle.clone(),
         Runtime {
             store,
-            factory: Arc::new(Client::new),
+            effects,
+            gateway: None,
             commands: received,
             logout: urgent,
-            epoch: cancelled,
             status,
-            client,
+            handle,
         },
-    )
+    ))
+}
+impl Runtime {
+    /// Test seam: an LG-compatible service at `gateway`, trusted by `root_pem`, with `names`
+    /// resolved to `address`.
+    #[cfg(feature = "test-support")]
+    pub fn with_test_service(
+        mut self,
+        gateway: &str,
+        root_pem: &str,
+        names: &[&str],
+        address: std::net::SocketAddr,
+    ) -> Result<Self, crate::cloud::Error> {
+        self.effects = self.effects.with_test_service(root_pem, names, address)?;
+        self.gateway = Some(gateway.into());
+        Ok(self)
+    }
+    /// The account alone, with no appliances to bridge.
+    pub async fn run(self, stop: watch::Receiver<bool>) -> io::Result<()> {
+        let link = crate::host::Link::open(&self, None)?;
+        crate::host::run(link, self, None, stop).await
+    }
 }
 impl Handle {
+    /// The host's signed-in client, unless a logout was admitted that the bridge has not
+    /// taken yet (`epoch` is the bridge's). Whether it was published.
+    pub(crate) fn publish_client(&self, epoch: u64, client: Option<Client>) -> bool {
+        let admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        if *admission.epoch.borrow() != epoch {
+            return false;
+        }
+        admission.client.send_replace(client.map(Arc::new));
+        true
+    }
+    /// The epoch admitted so far: logouts the bridge must take before anything newer.
+    pub(crate) fn admitted(&self) -> u64 {
+        *self
+            .admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .epoch
+            .borrow()
+    }
     /// Share successful account inventory reads without issuing another LG request.
     pub fn publish_inventory(&self, account: &str, epoch: u64, devices: serde_json::Value) {
         let admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
@@ -249,223 +327,6 @@ impl Handle {
         self.request(Action::Logout).await
     }
 }
-async fn owned_operation<T>(
-    operation: impl std::future::Future<Output = Result<T, Error>>,
-    stop: &mut watch::Receiver<bool>,
-    cancelled: &mut watch::Receiver<u64>,
-    epoch: u64,
-) -> Result<T, Error> {
-    if *stop.borrow() {
-        return Err(Error::Stopped);
-    }
-    if *cancelled.borrow() != epoch {
-        return Err(Error::Cancelled);
-    }
-    tokio::select! {biased; _=stop.changed()=>Err(Error::Stopped),_=cancelled.changed()=>Err(Error::Cancelled),result=operation=>result}
-}
-impl Runtime {
-    async fn save(&self, credentials: Option<Credentials>) -> Result<(), Error> {
-        self.store
-            .save(credentials)
-            .await
-            .map_err(|_| Error::Storage)
-    }
-    fn credentials(&self) -> Option<Credentials> {
-        self.store.credentials()
-    }
-    fn publish(&self, active: Option<&Client>, busy: bool, error: Option<String>) {
-        let credentials = self.credentials();
-        self.client.send_replace(
-            active
-                .filter(|client| client.authenticated())
-                .map(|client| Arc::new(client.clone())),
-        );
-        self.status.send_replace(Status {
-            logged_in: active.is_some_and(Client::authenticated),
-            expires: active.and_then(Client::expires_at),
-            busy,
-            stored: credentials.is_some(),
-            country: credentials.map(|c| c.country),
-            error,
-        });
-    }
-    /// Test seam: build clients against a fake LG service instead of `Client::new`.
-    #[cfg(feature = "test-support")]
-    pub fn with_client_factory(
-        mut self,
-        factory: impl Fn(&str) -> Result<Client, crate::cloud::Error> + Send + Sync + 'static,
-    ) -> Self {
-        self.factory = Arc::new(factory);
-        self
-    }
-    pub async fn run(mut self, mut stop: watch::Receiver<bool>) -> io::Result<()> {
-        let mut active = None;
-        let mut pending = None;
-        let clock = tokio::time::Instant::now();
-        let now = || clock.elapsed();
-        let mut renewal = Renewal::new(self.credentials().is_some(), now());
-        let succeeded = |renewal: &mut Renewal, expires: tokio::time::Instant| {
-            let remaining = expires.saturating_duration_since(tokio::time::Instant::now());
-            renewal.succeeded(remaining, now());
-        };
-        while !*stop.borrow() {
-            let due = renewal.next.map(|next| clock + next).unwrap_or_else(|| {
-                tokio::time::Instant::now() + std::time::Duration::from_secs(86400)
-            });
-            let command = tokio::select! {biased;
-                _=stop.changed()=>break,
-                command=self.logout.recv()=>match command {Some(command)=>command,None=>break},
-                _=tokio::time::sleep_until(due),if renewal.next.is_some()=>{
-                    let (result,_)=oneshot::channel();Command{action:Action::Refresh,epoch:*self.epoch.borrow(),result}
-                },
-                command=self.commands.recv()=>match command {Some(command)=>command,None=>break}
-            };
-            let epoch = *self.epoch.borrow_and_update();
-            if command.epoch != epoch {
-                let _ = command.result.send(Err(Error::Cancelled));
-                continue;
-            }
-            let refreshing = matches!(command.action, Action::Refresh);
-            if matches!(command.action, Action::Logout) {
-                self.publish(None, true, None);
-            } else {
-                self.publish(active.as_ref(), true, None);
-            }
-            let result = match command.action {
-                Action::Logout => {
-                    // Accepted logout revokes live access even if durable deletion
-                    // fails. Report the storage error without restoring the lease.
-                    active = None;
-                    pending = None;
-                    renewal.next = None;
-                    self.save(None)
-                        .await
-                        .map(|()| serde_json::json!({"ok":true}))
-                }
-                action => {
-                    let mut cancelled = self.epoch.clone();
-                    let operation = async {
-                        match action {
-                            Action::Login(country) => {
-                                let mut client =
-                                    (self.factory)(&country).map_err(|_| Error::InvalidInput)?;
-                                let url = client.sign_in_url().await.map_err(remote)?;
-                                pending = Some((country, client));
-                                Ok((serde_json::json!({"url":url}), None))
-                            }
-                            Action::Complete(url) => {
-                                let code = code(&url)?;
-                                let (country, mut client) =
-                                    pending.take().ok_or(Error::Unavailable)?;
-                                let now = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map_err(|_| Error::InvalidInput)?
-                                    .as_millis();
-                                let token = client
-                                    .complete_sign_in(
-                                        code,
-                                        now.try_into().map_err(|_| Error::InvalidInput)?,
-                                    )
-                                    .await?;
-                                Ok((
-                                    serde_json::json!({"ok":true}),
-                                    Some((
-                                        client,
-                                        Credentials {
-                                            country,
-                                            refresh: token.refresh_token().into(),
-                                        },
-                                    )),
-                                ))
-                            }
-                            Action::Refresh => {
-                                let credentials = self.credentials().ok_or(Error::Unavailable)?;
-                                if let Some(client) = active.as_mut() {
-                                    client
-                                        .authenticate(&credentials.refresh)
-                                        .await
-                                        .map_err(remote)?;
-                                    Ok((serde_json::json!({"ok":true}), None))
-                                } else {
-                                    let mut client = (self.factory)(&credentials.country)
-                                        .map_err(|_| Error::InvalidInput)?;
-                                    client
-                                        .authenticate(&credentials.refresh)
-                                        .await
-                                        .map_err(remote)?;
-                                    Ok((
-                                        serde_json::json!({"ok":true}),
-                                        Some((client, credentials)),
-                                    ))
-                                }
-                            }
-                            Action::Logout => unreachable!(),
-                        }
-                    };
-                    let result =
-                        owned_operation(operation, &mut stop, &mut cancelled, command.epoch).await;
-                    let result = if command.epoch != *self.epoch.borrow() {
-                        Err(Error::Cancelled)
-                    } else {
-                        result
-                    };
-                    match result {
-                        Ok((reply, Some((client, credentials)))) => {
-                            match self.save(Some(credentials)).await {
-                                Ok(()) => {
-                                    if command.epoch != *self.epoch.borrow() {
-                                        Err(Error::Cancelled)
-                                    } else {
-                                        if let Some(expires) = client.expires_at() {
-                                            succeeded(&mut renewal, expires);
-                                        }
-                                        active = Some(client);
-                                        Ok(reply)
-                                    }
-                                }
-                                Err(error) => Err(error),
-                            }
-                        }
-                        Ok((reply, None)) => Ok(reply),
-                        Err(error) => Err(error),
-                    }
-                }
-            };
-            if refreshing {
-                match &result {
-                    Ok(_) => {
-                        if let Some(expires) = active.as_ref().and_then(Client::expires_at) {
-                            succeeded(&mut renewal, expires);
-                        }
-                    }
-                    Err(error) => {
-                        renewal.failed(error, now());
-                        if matches!(error, Error::Authentication(_)) {
-                            active = None;
-                        }
-                    }
-                }
-            }
-            self.publish(
-                active.as_ref(),
-                false,
-                result.as_ref().err().map(ToString::to_string),
-            );
-            let _ = command.result.send(result);
-        }
-        self.commands.close();
-        self.logout.close();
-        while let Ok(command) = self.logout.try_recv() {
-            let _ = command.result.send(Err(Error::Stopped));
-        }
-        while let Ok(command) = self.commands.try_recv() {
-            let _ = command.result.send(Err(Error::Stopped));
-        }
-        self.publish(None, false, Some("Stopped".into()));
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,78 +377,40 @@ mod tests {
         drop(status);
     }
     #[tokio::test]
-    async fn cancellation_drops_owned_network_future_without_late_activation() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        struct Guard(Arc<AtomicBool>);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-        let dropped = Arc::new(AtomicBool::new(false));
-        let proof = dropped.clone();
-        let (started, ready) = oneshot::channel();
-        let (_stop, mut stopped) = watch::channel(false);
-        let (cancel, mut cancelled) = watch::channel(0);
-        let task = tokio::spawn(async move {
-            owned_operation(
-                async move {
-                    let _guard = Guard(proof);
-                    let _ = started.send(());
-                    std::future::pending::<Result<(), Error>>().await
-                },
-                &mut stopped,
-                &mut cancelled,
-                0,
-            )
-            .await
-        });
-        ready.await.unwrap();
-        cancel.send_replace(1);
-        assert!(matches!(task.await.unwrap(), Err(Error::Cancelled)));
-        assert!(dropped.load(Ordering::SeqCst));
-    }
-    #[tokio::test]
-    async fn logout_invalidates_queued_login_and_startup_restore_without_lg_requests() {
+    async fn logout_cancels_a_queued_login_and_deletes_the_credentials_without_lg() {
         let store = Arc::new(Memory(Mutex::new(Some(Credentials {
             country: "KR".into(),
             refresh: "saved".into(),
         }))));
-        let (handle, runtime) = new(store.clone());
-        let (old_result, old_reply) = oneshot::channel();
-        let (logout_result, logout_reply) = oneshot::channel();
-        {
-            let admission = handle.admission.lock().unwrap();
-            admission
-                .commands
-                .try_send(Command {
-                    action: Action::Login("KR".into()),
-                    epoch: 0,
-                    result: old_result,
-                })
-                .unwrap();
-            admission
-                .logout
-                .try_send(Command {
-                    action: Action::Logout,
-                    epoch: 1,
-                    result: logout_result,
-                })
-                .unwrap();
-            admission.epoch.send_replace(1);
-        }
+        let (handle, runtime) = new(store.clone()).unwrap();
+        // Admitted before the logout, taken after it: cancelled.
+        let login = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.login("KR".into()).await }
+        });
+        tokio::task::yield_now().await;
+        let logout = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.logout().await }
+        });
+        tokio::task::yield_now().await;
         let (stop, stopped) = watch::channel(false);
         let task = tokio::spawn(runtime.run(stopped));
-        tokio::time::timeout(std::time::Duration::from_secs(2), logout_reply)
+        let timeout = std::time::Duration::from_secs(2);
+        tokio::time::timeout(timeout, logout)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(matches!(old_reply.await.unwrap(), Err(Error::Cancelled)));
+        assert!(matches!(
+            tokio::time::timeout(timeout, login).await.unwrap().unwrap(),
+            Err(Error::Cancelled)
+        ));
         assert!(!handle.status().stored);
         assert!(matches!(handle.refresh().await, Err(Error::Unavailable)));
         stop.send_replace(true);
         task.await.unwrap().unwrap();
         assert!(store.credentials().is_none());
+        assert!(matches!(handle.logout().await, Err(Error::Stopped)));
     }
 }

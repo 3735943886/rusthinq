@@ -17,7 +17,7 @@ use rusthinq_app::{
     runtime::Event,
     tls_runtime::Service,
 };
-use rusthinq_bridge::{cloud::Client, pairing::Material, passthrough};
+use rusthinq_bridge::{pairing::Material, passthrough};
 use rusthinq_lifecycle::{Entry, Ledger};
 use rusthinq_protocol::{lg_compat::TlsPolicy, mqtt};
 use rusthinq_server::{
@@ -384,15 +384,14 @@ async fn bridge_round_trips(late_local: bool) {
         rusthinq_app::cloud_account::open(directory.path().join("account.json"))
             .await
             .unwrap();
-    let account_runtime = account_runtime.with_client_factory(move |country| {
-        Client::with_test_service(
-            country,
+    let account_runtime = account_runtime
+        .with_test_service(
             "https://lg.test/gateway",
             authority().certificate_pem(),
             &["lg.test"],
             http_address,
         )
-    });
+        .unwrap();
 
     let thin = FrontDoor::new(
         TlsConfig::default(),
@@ -438,7 +437,7 @@ async fn bridge_round_trips(late_local: bool) {
         .attach_cloud_account(account.clone())
         .unwrap();
     let (service, cloud) = service
-        .with_cloud_devices(pairings, account.clone(), relay)
+        .with_cloud_devices(pairings, account_runtime, relay)
         .await
         .unwrap();
     let handle = service.handle();
@@ -452,7 +451,6 @@ async fn bridge_round_trips(late_local: bool) {
     };
     let mut events = handle.subscribe();
     let (stop, stopped) = watch::channel(false);
-    let account_task = tokio::spawn(account_runtime.run(stopped.clone()));
     let cloud_task = tokio::spawn(cloud.run(stopped.clone()));
     let task = tokio::spawn(service.serve((thin, thin_listener), (local, local_listener), stopped));
 
@@ -647,13 +645,11 @@ async fn bridge_round_trips(late_local: bool) {
 
     drop(noise_device);
     stop.send_replace(true);
-    for task in [account_task, cloud_task] {
-        timeout(Duration::from_secs(5), task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
+    timeout(Duration::from_secs(5), cloud_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
@@ -695,21 +691,20 @@ async fn pairing_failure_before_any_change_leaves_nothing_owned() {
         rusthinq_app::cloud_account::open(dir.path().join("account.json"))
             .await
             .unwrap();
-    let account_runtime = account_runtime.with_client_factory(move |country| {
-        Client::with_test_service(
-            country,
+    let account_runtime = account_runtime
+        .with_test_service(
             "https://lg.test/gateway",
             authority().certificate_pem(),
             &["lg.test"],
             address,
         )
-    });
+        .unwrap();
     let broker = rusthinq_server::mqtt::Broker::sharing(server.handle(), Arc::new(SystemClock));
     let relay =
         passthrough::Relay::new(Default::default(), Arc::new(passthrough::HttpsConnector)).unwrap();
-    let (handle, cloud, _) = rusthinq_app::cloud_devices::Runtime::open(
+    let (handle, cloud) = rusthinq_app::cloud_devices::Runtime::open(
         dir.path().join("pairings.json"),
-        account.clone(),
+        account_runtime,
         runtime.handle(),
         server.handle(),
         broker.handle(),
@@ -718,7 +713,6 @@ async fn pairing_failure_before_any_change_leaves_nothing_owned() {
     .await
     .unwrap();
     let (stop, stopped) = watch::channel(false);
-    let account_task = tokio::spawn(account_runtime.run(stopped.clone()));
     let cloud_task = tokio::spawn(cloud.run(stopped));
     timeout(Duration::from_secs(5), async {
         while !account.status().logged_in {
@@ -746,16 +740,14 @@ async fn pairing_failure_before_any_change_leaves_nothing_owned() {
     assert_eq!(handle.snapshot().len(), 1);
     lg_inventory.lock().unwrap().clear();
     let owned = handle.operate(pair()).await.unwrap_err();
-    assert_eq!(owned.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(owned.kind, "already_exists");
 
     stop.send_replace(true);
-    for task in [account_task, cloud_task] {
-        timeout(Duration::from_secs(5), task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
+    timeout(Duration::from_secs(5), cloud_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     lg.abort();
 }
 
@@ -810,21 +802,20 @@ async fn device_deleted_from_the_account_is_unpaired_and_pairing_registers_it_ag
         rusthinq_app::cloud_account::open(dir.path().join("account.json"))
             .await
             .unwrap();
-    let account_runtime = account_runtime.with_client_factory(move |country| {
-        Client::with_test_service(
-            country,
+    let account_runtime = account_runtime
+        .with_test_service(
             "https://lg.test/gateway",
             authority().certificate_pem(),
             &["lg.test"],
             address,
         )
-    });
+        .unwrap();
     let broker = rusthinq_server::mqtt::Broker::sharing(server.handle(), Arc::new(SystemClock));
     let relay =
         passthrough::Relay::new(Default::default(), Arc::new(passthrough::HttpsConnector)).unwrap();
-    let (handle, cloud, _) = rusthinq_app::cloud_devices::Runtime::open(
+    let (handle, cloud) = rusthinq_app::cloud_devices::Runtime::open(
         path.clone(),
-        account.clone(),
+        account_runtime,
         runtime.handle(),
         server.handle(),
         broker.handle(),
@@ -833,7 +824,6 @@ async fn device_deleted_from_the_account_is_unpaired_and_pairing_registers_it_ag
     .await
     .unwrap();
     let (stop, stopped) = watch::channel(false);
-    let account_task = tokio::spawn(account_runtime.run(stopped.clone()));
     let cloud_task = tokio::spawn(cloud.run(stopped));
     // Any bridge operation brings the next account check forward. Each one returns only after
     // the check before it, so this waits for the first absence to be seen, then confirms it.
@@ -895,13 +885,11 @@ async fn device_deleted_from_the_account_is_unpaired_and_pairing_registers_it_ag
         .unwrap();
     assert!(lg_inventory.lock().unwrap().iter().any(|id| id == "d"));
     stop.send_replace(true);
-    for task in [account_task, cloud_task] {
-        timeout(Duration::from_secs(5), task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
+    timeout(Duration::from_secs(5), cloud_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let restored = Store::open(&path, 8).unwrap().snapshot();
     assert_eq!(restored.len(), 1);
     assert!(restored[0].enabled);

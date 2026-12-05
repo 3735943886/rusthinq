@@ -106,9 +106,7 @@ pub async fn open(path: PathBuf) -> io::Result<(Handle, Runtime)> {
     let store = tokio::task::spawn_blocking(move || Store::open(&path))
         .await
         .map_err(io::Error::other)??;
-    Ok(rusthinq_bridge::account::new(Arc::new(Persistence(
-        Arc::new(Mutex::new(store)),
-    ))))
+    rusthinq_bridge::account::new(Arc::new(Persistence(Arc::new(Mutex::new(store)))))
 }
 #[cfg(test)]
 mod tests {

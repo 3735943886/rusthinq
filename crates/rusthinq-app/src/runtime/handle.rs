@@ -529,15 +529,6 @@ impl Handle {
     pub(crate) fn state_changes(&self) -> watch::Receiver<()> {
         self.0.state_changed.subscribe()
     }
-    #[cfg(feature = "bridge")]
-    pub(crate) fn device(&self, id: &str) -> Option<Device> {
-        self.0
-            .devices
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(id)
-            .cloned()
-    }
     /// Check one publication's current scope without copying global projections.
     pub(crate) fn publication_current(
         &self,
