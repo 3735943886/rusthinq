@@ -191,9 +191,7 @@ fn waited(receipt: Result<rusthinq_server::Receipt, rusthinq_server::Reject>) ->
 impl Side {
     /// The firmware relay learns what LG commands before the appliance gets it.
     fn learn(&self, payload: &[u8]) -> Result<(), ()> {
-        let value: Value = serde_json::from_slice(payload.strip_suffix(&[0]).unwrap_or(payload))
-            .map_err(|_| ())?;
-        self.firmware.learn_command(&value).map_err(|error| {
+        self.firmware.learn_payload(payload).map_err(|error| {
             tracing::warn!(%error, "LG command refused by the firmware relay");
         })
     }

@@ -49,7 +49,8 @@ if rustup target list --installed 2>/dev/null | grep -qx wasm32-unknown-unknown;
         node --test crates/rusthinq-wasm/js/test.mjs crates/rusthinq-wasm/js/broker.test.mjs \
         crates/rusthinq-wasm/js/runtime.test.mjs crates/rusthinq-wasm/js/conformance.test.mjs \
         crates/rusthinq-wasm/js/authority.test.mjs crates/rusthinq-wasm/js/https.test.mjs \
-        crates/rusthinq-wasm/js/lg.test.mjs crates/rusthinq-wasm/js/lg-conformance.test.mjs
+        crates/rusthinq-wasm/js/lg.test.mjs crates/rusthinq-wasm/js/lg-conformance.test.mjs \
+        crates/rusthinq-wasm/js/firmware.test.mjs
 fi
 node --check crates/rusthinq-app/assets/controls.js
 node --check crates/rusthinq-app/assets/cloud-feed.js

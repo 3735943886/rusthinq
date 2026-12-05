@@ -54,6 +54,8 @@ export interface LgOptions {
   request?: typeof import('node:https').request;
   /** Replaces `tls.connect` for LG's MQTT servers (tests). */
   connect?: typeof import('node:tls').connect;
+  /** This host's own server names: the firmware front door never relays them. */
+  localNames?: string[];
 }
 export type LgCommand =
   /** LG's sign-in page for the country: `{url}`. */
@@ -123,6 +125,9 @@ export declare class RuntimeHost {
   /** `sign_in_url` resolves `{url}`, `sign_in` `{account}`, the others `{}`. */
   lg<C extends LgCommand>(command: C[0], fields?: C[1]): Promise<Record<string, unknown>>;
   lgStatus(): LgStatus;
+  /** For `js/firmware.mjs`'s front door. */
+  firmwareRoute(hello: Uint8Array): { incomplete?: true; refuse?: true; relay?: string; local?: string | null };
+  firmwareHandshake(name: string, ok: boolean): { error?: string };
   sessions(): Session[];
   stop(): Promise<void>;
 }

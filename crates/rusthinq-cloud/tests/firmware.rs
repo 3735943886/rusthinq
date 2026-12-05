@@ -1,4 +1,4 @@
-use rusthinq_bridge::firmware::{Error, Evidence, Hosts};
+use rusthinq_cloud::firmware::{Error, Evidence, Hosts, Route};
 use serde_json::json;
 
 #[test]
@@ -119,4 +119,58 @@ fn invalid_clock_and_host_do_not_change_evidence_or_renew_leases() {
         Evidence::Suspected { expires_at: 60_100 }
     );
     assert!(!Hosts::new(2).unwrap().route("cdn.example", 100).unwrap());
+}
+
+#[test]
+fn the_front_door_relays_what_lg_named_and_retries_of_failed_local_handshakes() {
+    let mut hosts = Hosts::new(8).unwrap();
+    hosts.confirm_local("rusthinq.lan", 0).unwrap();
+    // An LG command as delivered: JSON with its NUL.
+    hosts
+        .learn_payload(
+            br#"{"cmd":"otaCtrl","data":{"url":"https://FW.example/i.bin"}}"#.as_slice(),
+            1,
+        )
+        .unwrap();
+    hosts
+        .learn_payload(b"{\"url\":\"https://nul.example/\"}\0", 1)
+        .unwrap();
+    assert_eq!(hosts.learn_payload(b"not json", 1), Err(Error::NotJson));
+    assert_eq!(
+        hosts.front_door(Some("fw.example."), 2),
+        Route::Relay("fw.example".into())
+    );
+    assert_eq!(
+        hosts.front_door(Some("nul.example"), 2),
+        Route::Relay("nul.example".into())
+    );
+    assert_eq!(hosts.front_door(None, 2), Route::Local(None));
+    assert_eq!(
+        hosts.front_door(Some("1.2.3.4"), 2),
+        Route::Local(Some("1.2.3.4".into()))
+    );
+
+    // Unknown: answered here. Its handshake failing lets the retry through, for a while.
+    assert_eq!(
+        hosts.front_door(Some("cdn.example"), 3),
+        Route::Local(Some("cdn.example".into()))
+    );
+    hosts.handshake("cdn.example", false, 3).unwrap();
+    assert_eq!(
+        hosts.front_door(Some("cdn.example"), 4),
+        Route::Relay("cdn.example".into())
+    );
+
+    // Answered here once: never relayed, even after a failure.
+    hosts.handshake("local.example", true, 5).unwrap();
+    hosts.handshake("local.example", false, 6).unwrap();
+    assert_eq!(
+        hosts.front_door(Some("local.example"), 7),
+        Route::Local(Some("local.example".into()))
+    );
+    hosts.handshake("rusthinq.lan", false, 8).unwrap();
+    assert_eq!(
+        hosts.front_door(Some("rusthinq.lan"), 9),
+        Route::Local(Some("rusthinq.lan".into()))
+    );
 }

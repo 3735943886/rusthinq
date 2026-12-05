@@ -18,6 +18,15 @@
 //!   `lg_credentials`.
 //! - `lg_socket {conn, event: connected | data | closed, b64?, error?, rejected?}`.
 //! - `lg_status` → `{account, devices}`.
+//! - `lg_firmware_route {mono_ms, hello_b64}`: where a TLS connection on the HTTPS port goes,
+//!   from the bytes read so far → `{incomplete: true}` (read more), `{refuse: true}` (not a
+//!   ClientHello: close it), `{relay: host}` (a firmware download: pipe the bytes read and
+//!   the rest, untouched, to `host`:443, resolved so it reaches LG's real server) or `{local:
+//!   name | null}` (answer it here). `lg_firmware_handshake {mono_ms, name, ok}` once a local
+//!   handshake for `name` ended: a failure lets the appliance's retry through. `lg_open`'s
+//!   `local_names` are this host's own server names, never relayed. LG commands teach it the
+//!   firmware hosts before they reach the appliance, as the daemon's relay
+//!   (`rusthinq_cloud::firmware`).
 //!
 //! What the host does, in `out` among the runtime's items:
 //!
@@ -39,8 +48,10 @@ use rusthinq_broker::{Event, SessionId};
 use rusthinq_cloud::{
     account::Credentials,
     bridge::Local,
+    firmware::{Hosts, Route},
     link::{self, Appliance, Bridge, Command, Output, Pair, Socket, Uplink},
 };
+use rusthinq_protocol::client_hello::Hello;
 use rusthinq_runtime::runtime::StepId;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -59,6 +70,15 @@ pub(crate) struct Lg {
     told: BTreeMap<String, Appliance>,
     steps: HashMap<u64, StepId>,
     next: u64,
+    /// Which firmware downloads go to LG's real servers.
+    firmware: Hosts,
+}
+/// Firmware hosts remembered, as the daemon's relay.
+const FIRMWARE_HOSTS: usize = 256;
+/// The longest ClientHello read, as the daemon's front door.
+const MAX_HELLO: usize = 65536;
+fn millis(now: link::Now) -> u64 {
+    u64::try_from(now.mono.as_millis()).unwrap_or(u64::MAX)
 }
 fn failure_json(failure: &link::Failure) -> Value {
     json!({ "kind": failure.kind, "message": failure.message })
@@ -107,12 +127,29 @@ impl Lg {
         )
         .map_err(|error| failure(error.kind, error.message))?;
         bridge.tick(now);
+        let mut firmware =
+            Hosts::new(FIRMWARE_HOSTS).map_err(|_| failure("invalid", "firmware hosts"))?;
+        let names = match request.get("local_names") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(names)) => names
+                .iter()
+                .map(Value::as_str)
+                .collect::<Option<_>>()
+                .ok_or_else(|| invalid("`local_names` must be strings"))?,
+            Some(_) => return Err(invalid("`local_names` must be an array")),
+        };
+        for name in names {
+            firmware
+                .confirm_local(name, millis(now))
+                .map_err(|error| invalid(format!("local name {name}: {error:?}")))?;
+        }
         Ok(Self {
             bridge,
             kinds: HashMap::new(),
             told: BTreeMap::new(),
             steps: HashMap::new(),
             next: STEPS,
+            firmware,
         })
     }
     /// What the runtime knows of every appliance now.
@@ -162,8 +199,51 @@ impl Lg {
         };
         self.bridge.uplink(&local(id), uplink, now);
     }
-    pub(crate) fn ready(&mut self, id: &SessionId, deploy: &Value, now: link::Now) {
+    /// An appliance is Ready: its own endpoints are answered here, never relayed.
+    pub(crate) fn ready(
+        &mut self,
+        id: &SessionId,
+        deploy: &Value,
+        now: link::Now,
+    ) -> Result<(), String> {
         self.bridge.ready(&local(id), deploy.clone(), now);
+        self.firmware
+            .protect_local_endpoints(deploy, millis(now))
+            .map_err(|error| format!("local endpoint protection: {error:?}"))
+    }
+    pub(crate) fn firmware_route(
+        &mut self,
+        request: &Map<String, Value>,
+    ) -> Result<Value, Failure> {
+        let hello = B64
+            .decode(string(request, "hello_b64")?)
+            .map_err(|_| invalid("`hello_b64` is not base64"))?;
+        let now = unsigned(request, "mono_ms")?;
+        Ok(
+            match rusthinq_protocol::client_hello::parse(&hello, MAX_HELLO) {
+                Ok(Hello::Incomplete) => json!({ "incomplete": true }),
+                Err(_) => json!({ "refuse": true }),
+                Ok(Hello::Ready(name)) => match self.firmware.front_door(name.as_deref(), now) {
+                    Route::Relay(host) => json!({ "relay": host }),
+                    Route::Local(name) => json!({ "local": name }),
+                },
+            },
+        )
+    }
+    pub(crate) fn firmware_handshake(
+        &mut self,
+        request: &Map<String, Value>,
+    ) -> Result<Value, Failure> {
+        let name = string(request, "name")?;
+        let ok = request
+            .get("ok")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| invalid("`ok` must be a boolean"))?;
+        let now = unsigned(request, "mono_ms")?;
+        Ok(match self.firmware.handshake(name, ok, now) {
+            Ok(()) => json!({}),
+            Err(error) => json!({ "error": format!("{error:?}") }),
+        })
     }
     /// The runtime's deregistration of a forgotten device.
     pub(crate) fn deregister(&mut self, step: StepId, now: link::Now) {
@@ -179,9 +259,28 @@ impl Lg {
         &mut self,
         broker: &mut Broker,
         out: &mut Vec<Value>,
+        now: link::Now,
     ) -> Vec<(StepId, Result<(), String>)> {
         let mut steps = Vec::new();
-        for output in self.bridge.take() {
+        loop {
+            let outputs = self.bridge.take();
+            if outputs.is_empty() {
+                return steps;
+            }
+            self.carry_out(outputs, broker, out, &mut steps, now);
+        }
+    }
+    fn carry_out(
+        &mut self,
+        outputs: Vec<Output>,
+        broker: &mut Broker,
+        out: &mut Vec<Value>,
+        steps: &mut Vec<(StepId, Result<(), String>)>,
+        now: link::Now,
+    ) {
+        // LG commands the firmware relay refused: those deliveries failed.
+        let mut refused = Vec::new();
+        for output in outputs {
             match output {
                 Output::Effect { id, effect } => {
                     let (kind, mut value) = cloud::effect_json(effect);
@@ -240,6 +339,10 @@ impl Lg {
                     payload,
                     receipt,
                 } => {
+                    if let Err(error) = self.firmware.learn_payload(&payload, millis(now)) {
+                        refused.push((receipt, local.device.clone(), error));
+                        continue;
+                    }
                     let target = SessionId {
                         device: local.device,
                         generation: local.generation,
@@ -256,6 +359,10 @@ impl Lg {
                     payload,
                     receipt,
                 } => {
+                    if let Err(error) = self.firmware.learn_payload(&payload, millis(now)) {
+                        refused.push((receipt, local.device.clone(), error));
+                        continue;
+                    }
                     let target = SessionId {
                         device: local.device,
                         generation: local.generation,
@@ -286,7 +393,16 @@ impl Lg {
                 Output::Log(log) => out.push(json!({ "event": log_event(&log) })),
             }
         }
-        steps
+        for (receipt, device, error) in refused {
+            let log = rusthinq_cloud::effects::Log {
+                level: link::Level::Warn,
+                device: Some(device),
+                message: "LG command refused by the firmware relay".into(),
+                fields: json!({ "error": format!("{error:?}") }),
+            };
+            out.push(json!({ "event": log_event(&log) }));
+            self.bridge.delivered(receipt, link::Delivery::Failed, now);
+        }
     }
     pub(crate) fn status(&self) -> Value {
         json!({ "account": self.bridge.account(), "devices": self.bridge.statuses() })
