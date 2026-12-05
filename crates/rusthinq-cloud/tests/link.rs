@@ -705,7 +705,9 @@ fn a_renewal_lg_refuses_stops_using_the_account_but_keeps_its_credentials() {
     host.advance(Duration::from_secs(1));
     assert!(host.replies.is_empty());
     let status = host.bridge.account();
-    assert!(!status.logged_in && status.stored, "{status:?}");
+    // Not the whole status in the message: it names the account.
+    assert!(!status.logged_in);
+    assert!(status.stored);
     assert!(status.error.unwrap().contains("Authentication"));
     assert!(host.out.iter().any(|o| matches!(
         o,
