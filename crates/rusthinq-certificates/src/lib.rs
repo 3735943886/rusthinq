@@ -3,20 +3,20 @@
 //! the time and the check of a request's own signature are the host's.
 //!
 //! A test in `rusthinq-server` requires the bytes OpenSSL makes of the same fields.
+use der::Sequence;
 use rusthinq_protocol::client_hello::hostname;
 use sha1::{Digest, Sha1};
 use std::{str::FromStr, time::Duration};
 use x509_cert::{
     Certificate, TbsCertificate, Version,
-    certificate::CertificateInner,
     der::{
-        Any, DateTime, Decode, Encode,
+        Any, AnyRef, DateTime, Decode, Encode,
         asn1::{BitString, GeneralizedTime, Ia5String, OctetString, UtcTime},
-        oid::ObjectIdentifier,
+        oid::{AssociatedOid, ObjectIdentifier},
         pem::decode_vec,
     },
     ext::{
-        AsExtension, Extension,
+        Criticality, Extension, ToExtension,
         pkix::{
             AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage, KeyUsages,
             SubjectAltName, SubjectKeyIdentifier, name::GeneralName,
@@ -120,13 +120,13 @@ pub fn server(ca: &[u8], name: &str, spki: &[u8], issue: Issue) -> Result<Vec<u8
     extensions.add(dns(name)?)?;
     extensions.add(SubjectKeyIdentifier(key_identifier(&spki)?))?;
     let key_identifier = ca
-        .get::<SubjectKeyIdentifier>()
+        .get_extension::<SubjectKeyIdentifier>()
         .map_err(|_| Error::Authority)?
         .map(|(_, identifier)| identifier.0);
     extensions.add(AuthorityKeyIdentifier {
         key_identifier,
-        authority_cert_issuer: Some(vec![GeneralName::DirectoryName(ca.issuer.clone())]),
-        authority_cert_serial_number: Some(ca.serial_number.clone()),
+        authority_cert_issuer: Some(vec![GeneralName::DirectoryName(ca.issuer().clone())]),
+        authority_cert_serial_number: Some(ca.serial_number().clone()),
     })?;
     let mut extensions = extensions.list;
     for extension in &mut extensions {
@@ -136,8 +136,8 @@ pub fn server(ca: &[u8], name: &str, spki: &[u8], issue: Issue) -> Result<Vec<u8
         }
     }
     tbs(
-        &ca.subject_public_key_info,
-        ca.subject,
+        ca.subject_public_key_info(),
+        ca.subject().clone(),
         subject,
         spki,
         extensions,
@@ -153,8 +153,8 @@ pub fn client_tbs(ca: &[u8], subject: &[u8], spki: &[u8], issue: Issue) -> Resul
         return Err(Error::Key);
     }
     tbs(
-        &ca.subject_public_key_info,
-        ca.subject,
+        ca.subject_public_key_info(),
+        ca.subject().clone(),
         Name::from_der(subject).map_err(|_| Error::Request)?,
         SubjectPublicKeyInfoOwned::from_der(spki).map_err(|_| Error::Key)?,
         Vec::new(),
@@ -202,10 +202,13 @@ pub fn client(ca: &[u8], request_pem: &str, issue: Issue) -> Result<ClientReques
 /// The certificate (DER) of a `tbs` from here and its signature.
 pub fn assemble(tbs: &[u8], signature: &[u8]) -> Result<Vec<u8>, Error> {
     let encoding = |_| Error::Encoding;
-    let tbs_certificate = TbsCertificate::from_der(tbs).map_err(encoding)?;
-    CertificateInner {
-        signature_algorithm: tbs_certificate.signature.clone(),
-        tbs_certificate,
+    let signature_algorithm = TbsCertificate::from_der(tbs)
+        .map_err(encoding)?
+        .signature()
+        .clone();
+    CertificateFields {
+        tbs_certificate: AnyRef::from_der(tbs).map_err(encoding)?,
+        signature_algorithm,
         signature: BitString::from_bytes(signature).map_err(encoding)?,
     }
     .to_der()
@@ -227,7 +230,7 @@ pub fn request_info(subject: &[(&str, &str)], spki: &[u8]) -> Result<Vec<u8>, Er
     const O: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.10");
     const C: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.6");
     let encoding = |_| Error::Encoding;
-    let mut rdns = Vec::new();
+    let mut rdns = x509_cert::name::RdnSequence::default();
     for (kind, value) in subject {
         if value.is_empty() || value.len() > MAX_NAME {
             return Err(Error::Name);
@@ -253,7 +256,8 @@ pub fn request_info(subject: &[(&str, &str)], spki: &[u8]) -> Result<Vec<u8>, Er
     }
     CertReqInfo {
         version: RequestVersion::V1,
-        subject: x509_cert::name::RdnSequence(rdns),
+        // Only UTF8String and PrintableString values, as RFC 5280 asks.
+        subject: Name::hazmat_from_rdn_sequence(rdns),
         public_key: key(spki)?,
         attributes: Default::default(),
     }
@@ -295,8 +299,8 @@ impl<'a> Extensions<'a> {
             list: Vec::new(),
         }
     }
-    fn add(&mut self, extension: impl AsExtension) -> Result<(), Error> {
-        let extension = extension
+    fn add(&mut self, extension: impl Criticality + AssociatedOid + Encode) -> Result<(), Error> {
+        let extension = (&extension)
             .to_extension(self.subject, &self.list)
             .map_err(|_| Error::Encoding)?;
         self.list.push(extension);
@@ -314,8 +318,9 @@ fn key(spki: &[u8]) -> Result<SubjectPublicKeyInfoOwned, Error> {
 fn issuer(ca: &[u8]) -> Result<TbsCertificate, Error> {
     let ca = Certificate::from_der(ca)
         .map_err(|_| Error::Authority)?
-        .tbs_certificate;
-    signature_algorithm(&ca.subject_public_key_info).map_err(|_| Error::Authority)?;
+        .tbs_certificate()
+        .clone();
+    signature_algorithm(ca.subject_public_key_info()).map_err(|_| Error::Authority)?;
     Ok(ca)
 }
 fn signature_algorithm(
@@ -377,21 +382,39 @@ fn tbs(
         .unix_s
         .checked_add(DAYS * 86400)
         .ok_or(Error::Encoding)?;
-    TbsCertificate {
+    TbsFields {
         version: Version::V3,
         serial_number: SerialNumber::new(&serial).map_err(|_| Error::Encoding)?,
         signature: signature_algorithm(issuer_key)?,
         issuer,
-        validity: Validity {
-            not_before: time(issue.unix_s)?,
-            not_after: time(until)?,
-        },
+        validity: Validity::new(time(issue.unix_s)?, time(until)?),
         subject,
         subject_public_key_info: spki,
-        issuer_unique_id: None,
-        subject_unique_id: None,
         extensions: (!extensions.is_empty()).then_some(extensions),
     }
     .to_der()
     .map_err(|_| Error::Encoding)
+}
+
+/// RFC 5280's TBSCertificate without the unique identifiers, which x509-cert 0.3 builds only
+/// through a signer it holds itself.
+#[derive(Sequence)]
+struct TbsFields {
+    #[asn1(context_specific = "0", default = "Default::default")]
+    version: Version,
+    serial_number: SerialNumber,
+    signature: AlgorithmIdentifierOwned,
+    issuer: Name,
+    validity: Validity,
+    subject: Name,
+    subject_public_key_info: SubjectPublicKeyInfoOwned,
+    #[asn1(context_specific = "3", tag_mode = "EXPLICIT", optional = "true")]
+    extensions: Option<Vec<Extension>>,
+}
+/// RFC 5280's Certificate, around the `tbs` as it was signed.
+#[derive(Sequence)]
+struct CertificateFields<'a> {
+    tbs_certificate: AnyRef<'a>,
+    signature_algorithm: AlgorithmIdentifierOwned,
+    signature: BitString,
 }
