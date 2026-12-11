@@ -8,4 +8,4 @@ description = "Sans-IO certificates: the host makes keys, random numbers and sig
 [dependencies]
 rusthinq-protocol = { path = "../rusthinq-protocol" }
 x509-cert = { version = "0.3", default-features = false, features = ["pem"] }
-sha1 = { version = "0.10", default-features = false }
+sha1 = { version = "0.11", default-features = false }
