@@ -15,7 +15,7 @@ use crate::{
     pairing::{self, CertificateRequest, Check, Material},
 };
 use base64::Engine;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use std::{fmt, time::Duration};
 use url::Url;
