@@ -1,0 +1,15 @@
+[package]
+name = "rusthinq-scripting-tokio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rusthinq-scripting = { path = "../../core/rusthinq-scripting" }
+rusthinq-driver-config = { path = "../../core/rusthinq-driver-config" }
+rusthinq-task = { path = "../rusthinq-task" }
+tokio.workspace = true
+
+[dev-dependencies]
+rusthinq-scripting = { path = "../../core/rusthinq-scripting", features = ["test-support"] }
+rhai = { version = "=1.27.0", default-features = false, features = ["std", "sync"] }

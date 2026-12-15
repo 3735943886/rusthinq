@@ -202,8 +202,7 @@ What the daemon and wasm hosts each still decided on their own moved into the co
 
 ## Keeping the boundary
 
-The same rules hold for every sans-IO core (`rusthinq-protocol`, `-broker`, `-certificates`,
-`-cloud`, `-lifecycle`, `-runtime`, `-scripting` without its `worker` feature):
+The same rules hold for every sans-IO core, the crates under `crates/core`:
 
 - **A behaviour lives in the core once; hosts only carry it out.** A decision in host code (an
   `if` on what LG or an appliance said, a timeout, a retry, a backoff) is the smell: the other

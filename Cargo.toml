@@ -1,19 +1,23 @@
 [workspace]
 members = [
-    "crates/rusthinq-task",
-    "crates/rusthinq-driver-config",
-    "crates/rusthinq-protocol",
-    "crates/rusthinq-lifecycle",
-    "crates/rusthinq-server",
-    "crates/rusthinq-bridge",
-    "crates/rusthinq-app",
-    "crates/rusthinq-scripting",
-    "crates/rusthinq-tools",
-    "crates/rusthinq-wasm",
-    "crates/rusthinq-broker",
-    "crates/rusthinq-runtime",
-    "crates/rusthinq-certificates",
-    "crates/rusthinq-cloud",
+    # sans-IO: no tokio, sockets, clock or files; builds for wasm32
+    "crates/core/rusthinq-broker",
+    "crates/core/rusthinq-certificates",
+    "crates/core/rusthinq-cloud",
+    "crates/core/rusthinq-driver-config",
+    "crates/core/rusthinq-lifecycle",
+    "crates/core/rusthinq-protocol",
+    "crates/core/rusthinq-runtime",
+    "crates/core/rusthinq-scripting",
+    # tokio hosts of the core
+    "crates/tokio/rusthinq-app",
+    "crates/tokio/rusthinq-bridge",
+    "crates/tokio/rusthinq-scripting-tokio",
+    "crates/tokio/rusthinq-server",
+    "crates/tokio/rusthinq-task",
+    "crates/tokio/rusthinq-tools",
+    # wasm host of the core (JS ABI)
+    "crates/wasm/rusthinq-wasm",
 ]
 resolver = "2"
 
@@ -24,8 +28,8 @@ license = "GPL-2.0-or-later"
 
 [workspace.dependencies]
 serde_json = "1"
-# Only what the portable crates (task, scripting) need; crates doing network I/O add
-# `rt-multi-thread`, `net` and `io-util` themselves so the scripting engine still builds for wasm32.
+# Only crates under crates/tokio use it. The base set; crates doing network I/O add
+# `rt-multi-thread`, `net` and `io-util` themselves.
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 
 # Keep unwind: script/native callback panics are isolated with catch_unwind.

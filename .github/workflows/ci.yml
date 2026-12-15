@@ -47,7 +47,7 @@ jobs:
           "$RUNNER_TEMP/gui-deps/node_modules/.bin/playwright" install --with-deps chromium
       - name: Run browser checks
         run: |
-          python3 -m http.server 8765 --bind 127.0.0.1 --directory crates/rusthinq-app/assets &
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory crates/tokio/rusthinq-app/assets &
           timeout 10 bash -c 'until curl -sf http://127.0.0.1:8765/ >/dev/null; do sleep 0.2; done'
           NODE_PATH="$RUNNER_TEMP/gui-deps/node_modules" GUI_TEST_ARTIFACTS="$RUNNER_TEMP/gui-check" \
             node scripts/check-gui.cjs

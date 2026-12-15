@@ -1,0 +1,47 @@
+[package]
+name = "rusthinq-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["bridge", "scripting", "gui"]
+bridge = ["dep:rusthinq-bridge", "dep:rusthinq-cloud"]
+scripting = ["dep:rusthinq-scripting", "dep:rusthinq-scripting-tokio", "dep:notify", "rusthinq-runtime/scripting"]
+gui = []
+
+[dependencies]
+rusthinq-task = { path = "../rusthinq-task" }
+rusthinq-driver-config = { path = "../../core/rusthinq-driver-config" }
+notify = { version = "9.0", optional = true }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+toml = "1.1"
+rusthinq-server = { path = "../rusthinq-server" }
+tempfile = "3"
+rusthinq-protocol = { path = "../../core/rusthinq-protocol" }
+rusthinq-lifecycle = { path = "../../core/rusthinq-lifecycle" }
+rusthinq-runtime = { path = "../../core/rusthinq-runtime" }
+rusthinq-bridge = { path = "../rusthinq-bridge", optional = true }
+rusthinq-cloud = { path = "../../core/rusthinq-cloud", optional = true }
+rusthinq-scripting = { path = "../../core/rusthinq-scripting", optional = true }
+rusthinq-scripting-tokio = { path = "../rusthinq-scripting-tokio", optional = true }
+tokio = { workspace = true, features = ["signal", "rt-multi-thread", "net", "io-util"] }
+serde_json.workspace = true
+axum = { version = "0.8", features = ["ws"] }
+serde = { version = "1", features = ["derive"] }
+base64 = "0.23"
+subtle = "2"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+# vendored: builds OpenSSL from source instead of linking the build host's libssl, as 0.1
+# did. Needed for musl release targets and keeps the static build independent of the host.
+openssl = { version = "0.10", features = ["vendored"] }
+tokio-openssl = "0.6"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+rusthinq-bridge = { path = "../rusthinq-bridge", features = ["test-support"] }
+tower = { version = "0.5", features = ["util"] }
+tokio-tungstenite = "0.30"
+futures-util = "0.3"
