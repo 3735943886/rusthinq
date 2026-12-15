@@ -1,4 +1,4 @@
-<p align="center"><img src="crates/rusthinq-app/assets/logo.svg" alt="" width="128" /></p>
+<p align="center"><img src="crates/tokio/rusthinq-app/assets/logo.svg" alt="" width="128" /></p>
 
 # rusthinq
 
@@ -32,17 +32,28 @@ see [operations](docs/0.2-operations.md) for its limits and delivery semantics.
 
 ### Workspace
 
-| Crate | Responsibility |
-| --- | --- |
-| `rusthinq-task` | Bounded blocking task ownership and asynchronous drain |
-| `rusthinq-protocol` | Device wire formats and protocol decisions |
-| `rusthinq-lifecycle` | Device lifecycle, identity and generation transitions |
-| `rusthinq-server` | Local device transports and provisioning services |
-| `rusthinq-bridge` | LG account, cloud protocol and relay adapters |
-| `rusthinq-driver-config` | Shared driver resource defaults and validation, independent of Rhai |
-| `rusthinq-scripting` | Rhai execution and generic host effects |
-| `rusthinq-app` | Composed daemon, durable ownership, management, GUI and external MQTT |
-| `rusthinq-tools` | CLI, MCP, capture/replay and device setup utilities |
+The crates split along one boundary, as in a sans-IO library: decisions in `crates/core`,
+I/O in a host. Each core crate takes inputs and a clock and returns bytes, requests and
+deadlines; it has no tokio, sockets, clock, files or logs, and builds for wasm32.
+`scripts/check-0.2.sh` enforces this for every crate under `crates/core`.
+
+| Folder | Crate | Responsibility |
+| --- | --- | --- |
+| `crates/core` | `rusthinq-protocol` | Device wire formats and protocol decisions |
+| | `rusthinq-lifecycle` | Device lifecycle, identity and generation transitions |
+| | `rusthinq-broker` | Appliance session registry shared by ThinQ1 and ThinQ2 connections |
+| | `rusthinq-certificates` | Appliance certificates to be signed; keys and signing stay with the host |
+| | `rusthinq-cloud` | LG account, HTTP API, pairing and bridge link decisions |
+| | `rusthinq-driver-config` | Shared driver resource defaults and validation, independent of Rhai |
+| | `rusthinq-scripting` | Synchronous Rhai engine, scheduling and driver preparation |
+| | `rusthinq-runtime` | The app runtime: devices, sessions, scripts and their effects |
+| `crates/tokio` | `rusthinq-task` | Bounded blocking task ownership and asynchronous drain |
+| | `rusthinq-scripting-tokio` | One serialized blocking worker per script host |
+| | `rusthinq-server` | Local device transports and provisioning services (hosts the broker) |
+| | `rusthinq-bridge` | LG sockets, TLS and HTTP (hosts the cloud core) |
+| | `rusthinq-app` | Composed daemon (hosts the runtime), management, GUI and external MQTT |
+| | `rusthinq-tools` | CLI, MCP, capture/replay and device setup utilities |
+| `crates/wasm` | `rusthinq-wasm` | Driver engine and appliance broker behind a JSON ABI for WebAssembly hosts |
 
 ## Install as a service
 

@@ -217,7 +217,7 @@ const assert = require("node:assert/strict");
     route.fulfill({
       contentType: "text/html",
       body: fs.readFileSync(
-        path.join(__dirname, "../crates/rusthinq-app/assets/monitor.html"),
+        path.join(__dirname, "../crates/tokio/rusthinq-app/assets/monitor.html"),
         "utf8",
       ),
     }),
