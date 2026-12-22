@@ -67,11 +67,22 @@ impl Buffer {
         if name.is_empty() || name.len() > 256 {
             return Err("invalid timer name".into());
         }
-        self.emit(format!("timer:{name}:{after_ms:?}"), false)?;
-        *self.outputs.last_mut().expect("admitted timer") = Output::Timer { name, after_ms };
+        // Budgeted as its textual form, like any other non-publish output.
+        self.admit(format!("timer:{name}:{after_ms:?}").len(), false)?;
+        self.outputs.push(Output::Timer { name, after_ms });
         Ok(())
     }
     fn emit(&mut self, value: String, publish: bool) -> Result<(), Box<EvalAltResult>> {
+        self.admit(value.len(), publish)?;
+        self.outputs.push(if publish {
+            Output::Publish(value)
+        } else {
+            Output::Send(value)
+        });
+        Ok(())
+    }
+    /// Check one more output of `len` bytes against the limits and account for it.
+    fn admit(&mut self, len: usize, publish: bool) -> Result<(), Box<EvalAltResult>> {
         if self.preparing {
             return Err("module initialization output forbidden".into());
         }
@@ -80,20 +91,15 @@ impl Buffer {
         }
         let bytes = self
             .bytes
-            .checked_add(value.len())
+            .checked_add(len)
             .ok_or_else(|| Box::<EvalAltResult>::from("output size overflow"))?;
-        if value.len() > self.limits.string_bytes
+        if len > self.limits.string_bytes
             || bytes > self.limits.output_bytes
             || self.outputs.len() >= self.limits.outputs
         {
             return Err("output capacity exceeded".into());
         }
         self.bytes = bytes;
-        self.outputs.push(if publish {
-            Output::Publish(value)
-        } else {
-            Output::Send(value)
-        });
         Ok(())
     }
 }

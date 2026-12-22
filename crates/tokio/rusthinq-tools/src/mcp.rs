@@ -142,13 +142,13 @@ async fn dispatch_inner(
                 "read_device" => live.read(args),
                 "device_start" | "list_devices" | "health" | "inject" | "cloud_start"
                 | "cloud_stop" | "read_cloud" => {
-                    if client.is_none() {
-                        match Client::environment() {
-                            Ok(value) => *client = Some(value),
+                    let client = match client {
+                        Some(client) => &*client,
+                        None => match Client::environment() {
+                            Ok(value) => &*client.insert(value),
                             Err(error) => return Some(tool_result(id, Err(error))),
-                        }
-                    }
-                    let client = client.as_ref().expect("configured");
+                        },
+                    };
                     match name {
                         "device_start" => live.start(client, args).await,
                         "list_devices" => client.request("api/devices", None).await,

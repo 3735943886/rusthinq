@@ -214,8 +214,8 @@ fn validate(ledger: &Ledger, capacity: usize) -> io::Result<()> {
     Ok(())
 }
 fn encode(state: &State) -> Vec<u8> {
-    serde_json::to_vec(&json!({"version":2,"metadata":state.metadata,"generation_floor":state.generation_floor,"revision":state.ledger.revision,"next_incarnation":state.ledger.next_incarnation,
-        "entries":state.ledger.entries.iter().map(|entry| json!({"id":entry.id,"incarnation":entry.incarnation,"last_generation":entry.last_generation})).collect::<Vec<_>>()})).expect("JSON values")
+    json!({"version":2,"metadata":state.metadata,"generation_floor":state.generation_floor,"revision":state.ledger.revision,"next_incarnation":state.ledger.next_incarnation,
+        "entries":state.ledger.entries.iter().map(|entry| json!({"id":entry.id,"incarnation":entry.incarnation,"last_generation":entry.last_generation})).collect::<Vec<_>>()}).to_string().into_bytes()
 }
 fn decode(bytes: &[u8], capacity: usize) -> io::Result<State> {
     let value: Value =

@@ -1,6 +1,6 @@
 //! L2: process-wide lifecycle decisions with caller-supplied monotonic time.
 //! No protocol, transport, storage, clocks, or executor dependencies.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -398,12 +398,13 @@ impl Model {
         self.revision
             .checked_add(1)
             .ok_or(Error::CounterExhausted)?;
-        if !self.devices.contains_key(&id) {
-            let incarnation = self.next_incarnation;
-            self.next_incarnation = incarnation.checked_add(1).ok_or(Error::CounterExhausted)?;
-            self.devices.insert(
-                id.clone(),
-                State {
+        let state = match self.devices.entry(id.clone()) {
+            btree_map::Entry::Occupied(occupied) => occupied.into_mut(),
+            btree_map::Entry::Vacant(vacant) => {
+                let incarnation = self.next_incarnation;
+                self.next_incarnation =
+                    incarnation.checked_add(1).ok_or(Error::CounterExhausted)?;
+                vacant.insert(State {
                     device: Device {
                         entry: Entry {
                             id: id.clone(),
@@ -417,10 +418,9 @@ impl Model {
                     },
                     bridge_active: false,
                     close_target: None,
-                },
-            );
-        }
-        let state = self.devices.get_mut(&id).expect("inserted device");
+                })
+            }
+        };
         if let Some(old) = state.device.session {
             actions.push(Action::CloseSuperseded {
                 id: id.clone(),
@@ -451,7 +451,7 @@ impl Model {
         bridge_active: bool,
         actions: &mut Vec<Action>,
     ) -> Result<(), Error> {
-        let state = self.devices.get(&id).ok_or(Error::UnknownDevice)?;
+        let state = self.devices.get_mut(&id).ok_or(Error::UnknownDevice)?;
         let step = match &state.device.removal {
             Some(Removal::Active { .. }) => return Err(Error::Busy),
             Some(Removal::Failed { step, .. }) => *step,
@@ -461,7 +461,6 @@ impl Model {
         if self.next_operation == u64::MAX || self.revision == u64::MAX {
             return Err(Error::CounterExhausted);
         }
-        let state = self.devices.get_mut(&id).expect("device checked");
         if state.device.removal.is_none() {
             state.bridge_active = bridge_active;
             state.close_target = state.device.session.take();

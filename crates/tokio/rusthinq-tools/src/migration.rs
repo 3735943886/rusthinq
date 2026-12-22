@@ -335,7 +335,7 @@ pub fn migrate(source: &Path, destination: &Path) -> io::Result<Value> {
                 serde_json::to_string(
                     &json!({"schema":1,"credentials":{"country":code,"refresh":refresh}}),
                 )
-                .unwrap()
+                .map_err(io::Error::other)?
                 .as_bytes(),
             )?;
             config["cloud_account"] = json!("account.json");
@@ -480,7 +480,9 @@ pub fn migrate(source: &Path, destination: &Path) -> io::Result<Value> {
     let report = json!({"schema":1,"source":source,"archivedCloudFiles":archived,"retainedTopics":retained_topics,"migratedDevices":migrated_devices,"requiresReview":true,"warnings":warnings});
     write(
         &stage.path().join("migration.json"),
-        serde_json::to_vec_pretty(&report).unwrap().as_slice(),
+        serde_json::to_vec_pretty(&report)
+            .map_err(io::Error::other)?
+            .as_slice(),
     )?;
     // Refuse overwrite even after staging. The caller must keep both daemons stopped
     // during cutover; migration itself never starts one or performs network requests.

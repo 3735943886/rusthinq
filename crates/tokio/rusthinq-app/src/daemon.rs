@@ -467,14 +467,13 @@ impl Daemon {
         #[cfg(feature = "bridge")]
         rusthinq_bridge::resolver::set_servers(&config.bridge_dns)?;
         #[cfg(feature = "bridge")]
-        let pairing_path = config.cloud_account.as_ref().map(|path| {
-            let mut name = path.as_os_str().to_os_string();
-            name.push(".pairings");
-            PathBuf::from(name)
-        });
-        #[cfg(feature = "bridge")]
         let cloud_account = match config.cloud_account.clone() {
-            Some(path) => Some(crate::cloud_account::open(path).await?),
+            Some(path) => {
+                let mut pairings = path.as_os_str().to_os_string();
+                pairings.push(".pairings");
+                let (account, runtime) = crate::cloud_account::open(path).await?;
+                Some((account, runtime, PathBuf::from(pairings)))
+            }
             None => None,
         };
         #[cfg(feature = "scripting")]
@@ -555,30 +554,26 @@ impl Daemon {
                         Some(bytes)
                     }
                 };
-                let identities = (0..4)
-                    .map(|_| ca.server_identity(&config.hostname, policy))
-                    .collect::<io::Result<Vec<_>>>()?;
+                let identity = || ca.server_identity(&config.hostname, policy);
+                let identities = [identity()?, identity()?, identity()?, identity()?];
                 let mut storage = Storage::open(&config.device_ledger, 256)?;
                 let block = storage.reserve_generations(1_000_000)?;
                 Ok::<_, io::Error>((ca, storage, block, identities, custom_root))
             })
             .await
             .map_err(io::Error::other)??;
-        let mut identities = identities.into_iter();
+        let [
+            thin_identity,
+            mqtt_identity,
+            http_identity,
+            thinq1_https_identity,
+        ] = identities;
         // As 0.1, every device listener answers any requested name with a CA-signed leaf
         // (DNAT setups keep the appliance's LG names) and peers without SNI with `hostname`.
-        let thin_front = FrontDoor::new(
-            TlsConfig::default(),
-            vec![identities.next().expect("four identities")],
-            None,
-        )?
-        .with_minting(ca.clone(), policy, &name)?;
-        let mqtt_front = FrontDoor::new(
-            TlsConfig::default(),
-            vec![identities.next().expect("four identities")],
-            None,
-        )?
-        .with_minting(ca.clone(), policy, &name)?;
+        let thin_front = FrontDoor::new(TlsConfig::default(), vec![thin_identity], None)?
+            .with_minting(ca.clone(), policy, &name)?;
+        let mqtt_front = FrontDoor::new(TlsConfig::default(), vec![mqtt_identity], None)?
+            .with_minting(ca.clone(), policy, &name)?;
         #[cfg(feature = "bridge")]
         let firmware = rusthinq_bridge::passthrough::Relay::new(
             Default::default(),
@@ -591,15 +586,11 @@ impl Daemon {
             Some(Arc::new(firmware.clone()) as Arc<dyn rusthinq_server::tls::Passthrough>);
         #[cfg(not(feature = "bridge"))]
         let passthrough = None;
-        let http_front = FrontDoor::new(
-            TlsConfig::default(),
-            vec![identities.next().expect("four identities")],
-            passthrough,
-        )?
-        .with_minting(ca.clone(), policy, &name)?;
+        let http_front = FrontDoor::new(TlsConfig::default(), vec![http_identity], passthrough)?
+            .with_minting(ca.clone(), policy, &name)?;
         let thinq1_https_front = FrontDoor::new(
             TlsConfig::default(),
-            vec![identities.next().expect("four identities")],
+            vec![thinq1_https_identity],
             None,
         )?
         .with_minting(ca.clone(), policy, &name)?;
@@ -672,15 +663,11 @@ impl Daemon {
             None
         };
         #[cfg(feature = "bridge")]
-        let cloud_devices = if let Some((account, runtime)) = cloud_account {
+        let cloud_devices = if let Some((account, runtime, pairing_path)) = cloud_account {
             service.handle().attach_cloud_account(account)?;
             // The account runs in the bridge, with the devices.
             let (configured, cloud) = service
-                .with_cloud_devices(
-                    pairing_path.expect("account path"),
-                    runtime,
-                    firmware.clone(),
-                )
+                .with_cloud_devices(pairing_path, runtime, firmware.clone())
                 .await?;
             service = configured;
             Some(cloud)

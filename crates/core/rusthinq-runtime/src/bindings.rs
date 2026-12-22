@@ -90,13 +90,15 @@ impl Bindings {
                 && device.removal.is_none()
         })
     }
-    fn retire(&mut self, device: &str) {
-        let bound = self.bound.remove(device).expect("bound script");
-        self.retiring.insert(bound.binding);
-        self.unstopped.push(Retirement {
-            binding: bound.binding,
-            context: bound.context(device),
-        });
+    /// Retire scripts already taken out of `bound`.
+    fn retire(&mut self, removed: impl IntoIterator<Item = (String, Bound)>) {
+        for (device, bound) in removed {
+            self.retiring.insert(bound.binding);
+            self.unstopped.push(Retirement {
+                binding: bound.binding,
+                context: bound.context(&device),
+            });
+        }
     }
     /// Scripts to stop, each returned once. Take them after every call below.
     pub fn take_retirements(&mut self) -> Vec<Retirement> {
@@ -142,20 +144,15 @@ impl Bindings {
     pub fn reconcile(&mut self, devices: &[Device]) {
         let stale: Vec<_> = self
             .bound
-            .iter()
-            .filter(|(id, bound)| !Self::current(devices, id, bound.session))
-            .map(|(id, _)| id.clone())
+            .extract_if(.., |id, bound| !Self::current(devices, id, bound.session))
             .collect();
-        for id in stale {
-            self.retire(&id);
-        }
+        self.retire(stale);
     }
     /// Refuse everything from here on and retire every script.
     pub fn stop(&mut self) {
         self.stopped = true;
-        for id in self.bound.keys().cloned().collect::<Vec<_>>() {
-            self.retire(&id);
-        }
+        let all = std::mem::take(&mut self.bound);
+        self.retire(all);
     }
     /// `written_for` is the device a compiled script's context names; `slot` is whether the
     /// host itself can start another.

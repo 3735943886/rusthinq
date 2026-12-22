@@ -80,7 +80,9 @@ impl<'a> Cursor<'a> {
         Ok(self.take(1)?[0] as usize)
     }
     fn u16(&mut self) -> Result<usize, Error> {
-        Ok(u16::from_be_bytes(self.take(2)?.try_into().expect("two bytes")) as usize)
+        let (&bytes, rest) = self.0.split_first_chunk::<2>().ok_or(Error::Invalid)?;
+        self.0 = rest;
+        Ok(u16::from_be_bytes(bytes) as usize)
     }
 }
 fn body(bytes: &[u8]) -> Result<Option<String>, Error> {

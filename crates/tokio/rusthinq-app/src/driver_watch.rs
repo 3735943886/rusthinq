@@ -52,16 +52,19 @@ impl Changes {
         })
     }
     async fn next(&mut self) -> io::Result<()> {
-        if self.deadline.is_none() {
-            self.changed.changed().await.map_err(io::Error::other)?;
-            self.deadline = Some(tokio::time::Instant::now() + DEBOUNCE);
-        }
+        let deadline = match self.deadline {
+            Some(deadline) => deadline,
+            None => {
+                self.changed.changed().await.map_err(io::Error::other)?;
+                *self.deadline.insert(tokio::time::Instant::now() + DEBOUNCE)
+            }
+        };
         if let Some(error) = self.changed.borrow().as_ref() {
             return Err(io::Error::other(error.clone()));
         }
         // Keep the deadline across select cancellation by a lifecycle event.
         // Events during scanning remain pending for the next bounded window.
-        tokio::time::sleep_until(self.deadline.expect("pending filesystem event")).await;
+        tokio::time::sleep_until(deadline).await;
         if let Some(error) = self.changed.borrow_and_update().as_ref() {
             return Err(io::Error::other(error.clone()));
         }
