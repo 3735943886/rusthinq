@@ -614,8 +614,10 @@ impl Thinq1 {
         Ok(out)
     }
     fn frames(&mut self, now: Duration, out: &mut Vec<Output>) -> Result<(), Error> {
-        while self.owed.is_none() && self.buffer.len() >= 4 {
-            let size = i32::from_be_bytes(self.buffer[..4].try_into().expect("four bytes"));
+        while self.owed.is_none()
+            && let Some(&head) = self.buffer.first_chunk::<4>()
+        {
+            let size = i32::from_be_bytes(head);
             if size < 0 || size as usize > MAX {
                 return Err(Error::invalid());
             }

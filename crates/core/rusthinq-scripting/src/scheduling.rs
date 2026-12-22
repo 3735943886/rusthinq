@@ -135,20 +135,9 @@ impl<C, T, I: Deadline> Scheduler<C, T, I> {
         self.timers.values().map(|(_, deadline)| *deadline).min()
     }
     pub fn due_timers(&mut self, now: I) -> Vec<(String, String, C)> {
-        let due: Vec<_> = self
-            .timers
-            .iter()
-            .filter(|(_, (_, deadline))| *deadline <= now)
-            .map(|(key, _)| key.clone())
-            .collect();
-        due.into_iter()
-            .map(|(device, name)| {
-                let (context, _) = self
-                    .timers
-                    .remove(&(device.clone(), name.clone()))
-                    .expect("due timer");
-                (device, name, context)
-            })
+        self.timers
+            .extract_if(.., |_, (_, deadline)| *deadline <= now)
+            .map(|((device, name), (context, _))| (device, name, context))
             .collect()
     }
     /// Update the context of a device's pending timers. Their deadlines do not move.

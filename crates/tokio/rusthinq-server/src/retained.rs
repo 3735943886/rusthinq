@@ -124,15 +124,15 @@ impl Store {
         }))
     }
     pub fn remove_owner(&mut self, owner: &str) -> Vec<Tombstone> {
-        let topics: Vec<_> = self
-            .records
-            .values()
-            .filter(|record| record.owner == owner)
-            .map(|record| record.topic.clone())
-            .collect();
-        topics
-            .into_iter()
-            .filter_map(|topic| self.remove(owner, &topic).expect("matching owner"))
+        self.records
+            .extract_if(.., |_, record| record.owner == owner)
+            .map(|(_, record)| {
+                self.bytes -= size(&record);
+                Tombstone {
+                    owner: record.owner,
+                    topic: record.topic,
+                }
+            })
             .collect()
     }
     pub fn clear(&mut self) -> Vec<Tombstone> {
@@ -285,7 +285,7 @@ impl Cleanup {
             .collect()
     }
     pub fn checkpoint(&self) -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!({"version":2,"next":self.next,"pending":self.pending.values().map(|(deletion, _)| serde_json::json!({"owner":deletion.owner,"topic":deletion.topic})).collect::<Vec<_>>(),"deleting":self.deleting})).expect("JSON values")
+        serde_json::json!({"version":2,"next":self.next,"pending":self.pending.values().map(|(deletion, _)| serde_json::json!({"owner":deletion.owner,"topic":deletion.topic})).collect::<Vec<_>>(),"deleting":self.deleting}).to_string().into_bytes()
     }
     /// Reject malformed/unbounded recovery data; interrupted attempts are never restored.
     pub fn restore(capacity: usize, bytes: &[u8]) -> Result<Self, Error> {

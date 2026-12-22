@@ -876,27 +876,23 @@ impl Connection {
         payload: Vec<u8>,
         receipt: Receipt,
     ) -> Vec<Action<H>> {
+        let Some(id) = self.id.clone().filter(|id| registry.is_current(Some(id))) else {
+            return vec![
+                Action::Resolve(receipt, Delivery::Failed),
+                Action::Close(Disconnect::Closed),
+            ];
+        };
         let mut out = Vec::new();
-        if !registry.is_current(self.id.as_ref()) {
-            out.push(Action::Resolve(receipt, Delivery::Failed));
-            out.push(Action::Close(Disconnect::Closed));
-            return out;
-        }
-        let topic = format!(
-            "lime/devices/{}",
-            self.id.as_ref().expect("registered command").device
-        );
+        let topic = format!("lime/devices/{}", id.device);
         if !self.subscribed(&topic) {
             self.refuse(DownlinkRefusal::NotSubscribed, &payload, &mut out);
             out.push(Action::Resolve(receipt, Delivery::Failed));
             return out;
         }
-        if let Some(id) = self.id.clone() {
-            self.steps
-                .push_front(Step::Resolve(receipt, Delivery::Sent));
-            self.steps
-                .push_front(Step::Publish(Event::Sent(id, payload)));
-        }
+        self.steps
+            .push_front(Step::Resolve(receipt, Delivery::Sent));
+        self.steps
+            .push_front(Step::Publish(Event::Sent(id, payload)));
         out.push(Action::Write {
             frame,
             receipt: Some(receipt),
@@ -953,14 +949,9 @@ impl Connection {
             out.push(Action::Close(Disconnect::IdleTimeout));
             return out;
         }
-        let due = self
-            .new_provisioning
-            .as_ref()
-            .is_some_and(|(due, _)| *due <= now);
-        if !due {
+        let Some((_, did)) = self.new_provisioning.take_if(|(due, _)| *due <= now) else {
             return out;
-        }
-        let (_, did) = self.new_provisioning.take().expect("armed follow-up");
+        };
         let topic = format!("lime/devices/{did}");
         if !self.subscribed(&topic) {
             return out;

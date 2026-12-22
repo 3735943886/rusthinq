@@ -96,9 +96,12 @@ impl<'a> Cursor<'a> {
         Ok(self.take(1)?[0])
     }
     fn number(&mut self) -> Result<u16, Error> {
-        Ok(u16::from_be_bytes(
-            self.take(2)?.try_into().expect("two bytes"),
-        ))
+        let (&bytes, rest) = self
+            .0
+            .split_first_chunk::<2>()
+            .ok_or(Error::Malformed(Check::Truncated))?;
+        self.0 = rest;
+        Ok(u16::from_be_bytes(bytes))
     }
     fn string(&mut self) -> Result<String, Error> {
         let n = self.number()? as usize;
