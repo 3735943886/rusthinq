@@ -16,29 +16,6 @@ pub enum Error {
     Closed,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn oversized_chunk_never_enters_the_retained_buffer() {
-        let mut model = Session::new(64, Duration::from_secs(90), Duration::ZERO);
-        let mut bytes = vec![0; 1_000_000];
-        bytes[..4].copy_from_slice(&100_000_i32.to_be_bytes());
-        assert_eq!(
-            model.input(Input::Bytes(&bytes), Duration::ZERO).error,
-            Some(Error::PayloadExceeded)
-        );
-        assert!(model.buffer.is_empty());
-        assert!(model.buffer.capacity() <= 64 + 4);
-        assert_eq!(
-            model.input(Input::Bytes(&bytes), Duration::ZERO).error,
-            Some(Error::Closed)
-        );
-        assert!(model.buffer.is_empty());
-    }
-}
-
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "ThinQ1 protocol error: {self:?}")
@@ -228,5 +205,28 @@ impl Session {
         }
         actions.push(Action::Data(payload.to_vec()));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_chunk_never_enters_the_retained_buffer() {
+        let mut model = Session::new(64, Duration::from_secs(90), Duration::ZERO);
+        let mut bytes = vec![0; 1_000_000];
+        bytes[..4].copy_from_slice(&100_000_i32.to_be_bytes());
+        assert_eq!(
+            model.input(Input::Bytes(&bytes), Duration::ZERO).error,
+            Some(Error::PayloadExceeded)
+        );
+        assert!(model.buffer.is_empty());
+        assert!(model.buffer.capacity() <= 64 + 4);
+        assert_eq!(
+            model.input(Input::Bytes(&bytes), Duration::ZERO).error,
+            Some(Error::Closed)
+        );
+        assert!(model.buffer.is_empty());
     }
 }
