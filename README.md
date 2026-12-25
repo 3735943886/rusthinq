@@ -11,6 +11,12 @@ management API, web dashboard and MQTT output.
 0.2 is mostly working and in daily use with various ThinQ2 appliances.
 ThinQ1 has not been tested with real hardware; reports are welcome.
 
+## Related projects
+
+- [rusthinq-scripts](https://github.com/3735943886/rusthinq-scripts): the Rhai device drivers rusthinq runs.
+- [rusthinq-local](https://github.com/3735943886/rusthinq-local): Home Assistant integration with rusthinq built in.
+- [rusthinq for Homey](https://homey.app/a/dev.ildevice.rusthinq/test/): Homey app for local LG ThinQ control (unlisted; install from this link).
+
 ## Architecture
 
 ### Runtime boundaries
