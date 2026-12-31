@@ -12,7 +12,7 @@ test-support = []
 rusthinq-driver-config = { path = "../rusthinq-driver-config" }
 # Without rhai's default `ahash/runtime-rng`: hash seeds come from ahash's compile-time
 # randomness, so the engine needs no OS random source and builds for wasm32-unknown-unknown.
-rhai = { version = "=1.27.0", default-features = false, features = ["std", "sync", "internals", "serde"] }
+rhai = { version = "=1.28.0", default-features = false, features = ["std", "sync", "internals", "serde"] }
 rusthinq-protocol = { path = "../rusthinq-protocol" }
 serde_json.workspace = true
 base64 = "0.23"
