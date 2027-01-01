@@ -12,7 +12,7 @@ test-support = []
 rusthinq-driver-config = { path = "../rusthinq-driver-config" }
 # Without rhai's default `ahash/runtime-rng`: hash seeds come from ahash's compile-time
 # randomness, so the engine needs no OS random source and builds for wasm32-unknown-unknown.
-rhai = { version = "=1.28.0", default-features = false, features = ["std", "sync", "internals", "serde"] }
+rhai = { workspace = true, features = ["std", "sync", "internals", "serde"] }
 rusthinq-protocol = { path = "../rusthinq-protocol" }
 serde_json.workspace = true
 base64 = "0.23"
@@ -20,7 +20,7 @@ sha2 = "0.11"
 
 # No driver calls `timestamp()`; without it rhai needs no clock on wasm targets.
 [target.'cfg(target_family = "wasm")'.dependencies]
-rhai = { version = "=1.28.0", default-features = false, features = ["no_time"] }
+rhai = { workspace = true, features = ["no_time"] }
 
 [dev-dependencies]
 tempfile = "3"

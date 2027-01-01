@@ -12,4 +12,4 @@ tokio.workspace = true
 
 [dev-dependencies]
 rusthinq-scripting = { path = "../../core/rusthinq-scripting", features = ["test-support"] }
-rhai = { version = "=1.28.0", default-features = false, features = ["std", "sync"] }
+rhai = { workspace = true, features = ["std", "sync"] }
