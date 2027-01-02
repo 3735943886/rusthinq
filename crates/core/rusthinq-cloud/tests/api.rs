@@ -377,6 +377,59 @@ fn sign_in_keeps_every_home_with_the_current_one_first() {
     assert_eq!(client.household(), Some("home"));
     // A malformed or repeated home is left out; it does not fail the sign-in.
     assert_eq!(client.households(), ["home", "away"]);
+    // The malformed one is reported, the repeated one is not.
+    let log = host.logs.last().unwrap();
+    assert_eq!((log.level, &log.fields), (Level::Warn, &json!({"homes":1})));
+}
+
+#[test]
+fn homes_past_the_limit_are_left_out_and_reported() {
+    let mut host = Host::default();
+    let mut items = vec![json!({"homeId":"home","currentHomeYn":"Y"})];
+    items.extend((0..api::MAX_HOMES + 1).map(|n| json!({"homeId":format!("h{n}")})));
+    host.replies.extend([
+        (200, json!({"access_token":"access","expires_in":600})),
+        (200, json!({"status":1,"account":{"userNo":"user"}})),
+        ok(Value::Null),
+        ok(json!({ "item": items })),
+    ]);
+    let (client, result) = host.run(client().authenticate("refresh".into()));
+    result.unwrap();
+    assert_eq!(client.households().len(), api::MAX_HOMES);
+    assert_eq!(host.logs.last().unwrap().fields, json!({"homes":2}));
+}
+
+#[test]
+fn a_fresh_list_reads_the_homes_again_and_refuses_an_unreadable_one() {
+    let mut host = Host::default();
+    let client = signed_in(&mut host);
+    host.sent.clear();
+    host.replies.extend([
+        ok(json!({"item":[{"homeId":"home","currentHomeYn":"Y"},{"homeId":"new"}]})),
+        ok(json!({"devices":[]})),
+        ok(json!({"devices":[{"deviceId":"d"}]})),
+    ]);
+    let devices = host.run(client.list_devices_afresh()).unwrap();
+    assert_eq!(devices, [json!({"deviceId":"d","homeId":"new"})]);
+    assert_eq!(
+        paths(&host),
+        [
+            ("list_homes", "/service/homes".to_owned()),
+            ("list_devices", "/service/homes/home".to_owned()),
+            ("list_devices", "/service/homes/new".to_owned()),
+        ]
+    );
+    for items in [
+        json!([]),
+        json!([{"homeId":"home","currentHomeYn":"Y"},{"homeId":".."}]),
+        json!([{"homeId":"home","currentHomeYn":"Y"},{}]),
+    ] {
+        host.replies.push_back(ok(json!({ "item": items })));
+        assert_eq!(
+            host.run(client.list_devices_afresh()),
+            Err(Error::InvalidResponse)
+        );
+    }
 }
 
 #[test]

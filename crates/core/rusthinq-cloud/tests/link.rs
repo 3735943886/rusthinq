@@ -476,6 +476,67 @@ fn forgetting_a_device_stops_its_bridge_and_deregisters_it_with_lg() {
     assert_eq!(host.bridge.quiesce("d", Some(1)), Ok(false));
 }
 
+/// `d` is missing from the homes read at sign-in and from a first account check; `homes` and
+/// `devices` are what LG answers when the second check reads the account again.
+fn missing_twice(homes: Value, devices: Vec<Value>) -> Host {
+    let none = || ok(json!({ "devices": [] }));
+    let home = json!([{ "homeId": "home", "currentHomeYn": "Y" }]);
+    let mut replies = sign_in();
+    replies.extend([none(), ok(json!({ "item": home })), none()]);
+    let mut host = Host::new(Some(&paired()), replies);
+    let offline = Appliance {
+        online: false,
+        ..online(7)
+    };
+    host.bridge.appliance("d", Some(offline), host.now);
+    host.settle();
+    assert!(host.replies.is_empty());
+    assert_eq!(host.bridge.pairings().records().len(), 1);
+    host.replies.extend([none(), ok(json!({ "item": homes }))]);
+    host.replies.extend(
+        devices
+            .into_iter()
+            .map(|list| ok(json!({ "devices": list }))),
+    );
+    host.take();
+    host.advance(Duration::from_secs(60));
+    assert!(host.replies.is_empty());
+    host
+}
+
+#[test]
+fn an_appliance_in_a_home_made_since_sign_in_stays_paired() {
+    let mut host = missing_twice(
+        json!([{ "homeId": "home", "currentHomeYn": "Y" }, { "homeId": "new" }]),
+        vec![json!([]), json!([{ "deviceId": "d" }])],
+    );
+    assert_eq!(host.bridge.pairings().records().len(), 1);
+    // One check publishes one inventory: the one that found it.
+    let out = host.take();
+    assert!(
+        matches!(&out[..], [Output::Inventory(list)] if list.len() == 1),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn an_account_with_an_unreadable_home_unpairs_nothing() {
+    let host = missing_twice(
+        json!([{ "homeId": "home", "currentHomeYn": "Y" }, { "homeId": ".." }]),
+        vec![],
+    );
+    assert_eq!(host.bridge.pairings().records().len(), 1);
+}
+
+#[test]
+fn an_appliance_absent_from_every_home_twice_is_unpaired() {
+    let host = missing_twice(
+        json!([{ "homeId": "home", "currentHomeYn": "Y" }]),
+        vec![json!([])],
+    );
+    assert!(host.bridge.pairings().records().is_empty());
+}
+
 #[test]
 fn a_store_that_lands_after_its_operation_timed_out_still_takes_effect() {
     let mut host = Host::new(Some(&paired()), sign_in());

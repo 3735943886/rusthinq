@@ -156,6 +156,20 @@ pub fn text(value: &str, max: usize) -> Result<(), Error> {
 fn home_id(value: &str) -> bool {
     text(value, 256).is_ok() && !matches!(value, "." | "..")
 }
+/// The home IDs of LG's list, `first` leading, and how many homes had to be left out: those
+/// with an unusable ID and those past [`MAX_HOMES`]. A repeated home is not left out.
+fn home_ids(items: &[Value], first: Option<&str>) -> (Vec<String>, usize) {
+    let mut homes: Vec<String> = first.map(str::to_owned).into_iter().collect();
+    let mut left_out = 0;
+    for item in items {
+        match item["homeId"].as_str().filter(|id| home_id(id)) {
+            Some(id) if homes.iter().any(|known| known == id) => {}
+            Some(id) if homes.len() < MAX_HOMES => homes.push(id.to_owned()),
+            _ => left_out += 1,
+        }
+    }
+    (homes, left_out)
+}
 pub fn endpoint(value: &str) -> Result<Url, Error> {
     if value.len() > 4096 {
         return Err(Error::InvalidResponse);
@@ -813,16 +827,13 @@ impl Client {
             return Err(Error::InvalidResponse);
         }
         // The current home routes additions; the others are read too, so an appliance kept in
-        // another home is still found. A malformed other home is left out rather than failing
-        // the sign-in.
-        let mut households = vec![home.to_owned()];
-        for other in items.iter().filter_map(|home| home["homeId"].as_str()) {
-            if households.len() >= MAX_HOMES {
-                break;
-            }
-            if home_id(other) && !households.iter().any(|known| known == other) {
-                households.push(other.to_owned());
-            }
+        // another home is still found. An unreadable other home is left out rather than failing
+        // the sign-in; `list_devices_afresh` refuses such a list instead.
+        let (households, left_out) = home_ids(items, Some(home));
+        if left_out > 0 {
+            let message = "LG homes left out; their appliances are not listed";
+            let fields = json!({ "homes": left_out });
+            io.log(Level::Warn, None, message, fields).await;
         }
         let (now, _) = io.now().await?;
         if now >= expires {
@@ -920,6 +931,34 @@ impl Client {
     }
     pub fn list_devices(&self) -> Task<Result<Vec<Value>, Error>> {
         self.read(|client, io| async move { client.devices(&io).await })
+    }
+    /// [`Client::list_devices`] over the homes the account has now, not those read at sign-in.
+    /// A home that cannot be read fails the list, so an appliance absent from it has left the
+    /// account.
+    pub fn list_devices_afresh(&self) -> Task<Result<Vec<Value>, Error>> {
+        self.read(|mut client, io| async move {
+            let (now, _) = io.now().await?;
+            if !client.authenticated(now) {
+                return Err(Error::NotAuthenticated);
+            }
+            let gateway = client.gateway.as_ref().ok_or(Error::NotAuthenticated)?;
+            let homes = api(
+                &io,
+                "list_homes",
+                append(&gateway.api, "service/homes")?,
+                Method::Get,
+                client.account_headers()?,
+                None,
+            )
+            .await?;
+            let items = homes["item"].as_array().ok_or(Error::InvalidResponse)?;
+            let (households, left_out) = home_ids(items, None);
+            if households.is_empty() || left_out > 0 {
+                return Err(Error::InvalidResponse);
+            }
+            client.households = households;
+            client.devices(&io).await
+        })
     }
     /// Success requires a confirmed remote acknowledgement; never best-effort.
     pub fn remove_device(&self, device: String) -> Task<Result<(), Error>> {
