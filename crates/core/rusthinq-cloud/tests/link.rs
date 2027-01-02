@@ -19,6 +19,10 @@ const PEM: &str = "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\
 fn ok(result: Value) -> (u16, Value) {
     (200, json!({"resultCode":"0000","result":result}))
 }
+/// LG's home list with the one home `home`.
+fn homes() -> (u16, Value) {
+    ok(json!({ "item": [{ "homeId": "home", "currentHomeYn": "Y" }] }))
+}
 fn sign_in() -> Vec<(u16, Value)> {
     let api = "https://api.example/";
     vec![
@@ -28,7 +32,7 @@ fn sign_in() -> Vec<(u16, Value)> {
         (200, json!({ "access_token": "access", "expires_in": 600 })),
         (200, json!({ "status": 1, "account": { "userNo": "user" } })),
         ok(Value::Null),
-        ok(json!({ "item": [{ "homeId": "home", "currentHomeYn": "Y" }] })),
+        homes(),
     ]
 }
 fn material() -> Material {
@@ -247,7 +251,7 @@ fn writes(out: &[Output]) -> usize {
 /// Signed in, `d` online in session 7 and its cloud session Ready: the connection.
 fn bridged() -> (Host, u64) {
     let mut replies = sign_in();
-    replies.push(ok(json!({ "devices": [{ "deviceId": "d" }] })));
+    replies.extend([homes(), ok(json!({ "devices": [{ "deviceId": "d" }] }))]);
     let mut host = Host::new(Some(&paired()), replies);
     assert!(host.bridge.account().logged_in);
     assert_eq!(host.bridge.account().account.as_deref(), Some("user"));
@@ -454,7 +458,7 @@ fn forgetting_a_device_stops_its_bridge_and_deregisters_it_with_lg() {
             .iter()
             .all(|o| !matches!(o, Output::Connect { .. }))
     );
-    host.replies.push_back(ok(Value::Null));
+    host.replies.extend([homes(), ok(Value::Null)]);
     host.bridge.deregister(9, "d", host.now);
     host.settle();
     assert_eq!(host.sent.last().map(String::as_str), Some("remove_device"));
@@ -476,13 +480,10 @@ fn forgetting_a_device_stops_its_bridge_and_deregisters_it_with_lg() {
     assert_eq!(host.bridge.quiesce("d", Some(1)), Ok(false));
 }
 
-/// `d` is missing from the homes read at sign-in and from a first account check; `homes` and
-/// `devices` are what LG answers when the second check reads the account again.
-fn missing_twice(homes: Value, devices: Vec<Value>) -> Host {
-    let none = || ok(json!({ "devices": [] }));
-    let home = json!([{ "homeId": "home", "currentHomeYn": "Y" }]);
+/// `d` is missing from a first account check; the second one reads `homes_now` and `devices`.
+fn missing_then(homes_now: Value, devices: Vec<Value>) -> Host {
     let mut replies = sign_in();
-    replies.extend([none(), ok(json!({ "item": home })), none()]);
+    replies.extend([homes(), ok(json!({ "devices": [] }))]);
     let mut host = Host::new(Some(&paired()), replies);
     let offline = Appliance {
         online: false,
@@ -492,7 +493,7 @@ fn missing_twice(homes: Value, devices: Vec<Value>) -> Host {
     host.settle();
     assert!(host.replies.is_empty());
     assert_eq!(host.bridge.pairings().records().len(), 1);
-    host.replies.extend([none(), ok(json!({ "item": homes }))]);
+    host.replies.push_back(ok(json!({ "item": homes_now })));
     host.replies.extend(
         devices
             .into_iter()
@@ -506,7 +507,7 @@ fn missing_twice(homes: Value, devices: Vec<Value>) -> Host {
 
 #[test]
 fn an_appliance_in_a_home_made_since_sign_in_stays_paired() {
-    let mut host = missing_twice(
+    let mut host = missing_then(
         json!([{ "homeId": "home", "currentHomeYn": "Y" }, { "homeId": "new" }]),
         vec![json!([]), json!([{ "deviceId": "d" }])],
     );
@@ -521,16 +522,16 @@ fn an_appliance_in_a_home_made_since_sign_in_stays_paired() {
 
 #[test]
 fn an_account_with_an_unreadable_home_unpairs_nothing() {
-    let host = missing_twice(
+    let host = missing_then(
         json!([{ "homeId": "home", "currentHomeYn": "Y" }, { "homeId": ".." }]),
-        vec![],
+        vec![json!([])],
     );
     assert_eq!(host.bridge.pairings().records().len(), 1);
 }
 
 #[test]
 fn an_appliance_absent_from_every_home_twice_is_unpaired() {
-    let host = missing_twice(
+    let host = missing_then(
         json!([{ "homeId": "home", "currentHomeYn": "Y" }]),
         vec![json!([])],
     );
@@ -550,7 +551,7 @@ fn a_store_that_lands_after_its_operation_timed_out_still_takes_effect() {
     );
     host.hold = true;
     host.replies
-        .push_back(ok(json!({ "devices": [{ "deviceId": "d" }] })));
+        .extend([homes(), ok(json!({ "devices": [{ "deviceId": "d" }] }))]);
     host.settle();
     host.take();
     host.bridge.command(
@@ -696,7 +697,7 @@ fn signing_in_stores_the_credentials_before_the_account_is_used() {
         (200, json!({ "access_token": "access", "expires_in": 600 })),
         (200, json!({ "status": 1, "account": { "userNo": "user" } })),
         ok(Value::Null),
-        ok(json!({ "item": [{ "homeId": "home", "currentHomeYn": "Y" }] })),
+        homes(),
     ]);
     host.hold = true;
     host.bridge.command(
@@ -862,7 +863,7 @@ fn material_not_valid_now_is_never_connected_with() {
     let mut replies = sign_in();
     // The account is reconciled again meanwhile.
     for _ in 0..4 {
-        replies.push(ok(json!({ "devices": [{ "deviceId": "d" }] })));
+        replies.extend([homes(), ok(json!({ "devices": [{ "deviceId": "d" }] }))]);
     }
     let mut host = Host::new(Some(&paired()), replies);
     host.expired = true;

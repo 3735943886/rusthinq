@@ -317,8 +317,7 @@ pub(super) async fn unpair(
     Ok(json!({}))
 }
 /// The daemon's `reconcile_account`: a device deleted from the LG account is unpaired, once
-/// a second poll confirms it is absent. The homes read at sign-in can be out of date, so an
-/// appliance missing from them is looked for in the homes the account has now.
+/// a second poll confirms it is absent.
 pub(super) async fn reconcile(
     io: Io,
     client: Client,
@@ -328,60 +327,44 @@ pub(super) async fn reconcile(
         .account_identity()
         .ok_or_else(Failure::stale)?
         .to_owned();
-    let mut inventory = listed(&io, client.list_devices()).await?;
-    let mut missing = Vec::new();
+    let inventory = listed(&io, &client).await?;
+    // An appliance can be in a home that could not be read: nothing shows it left.
+    if !inventory.complete {
+        return Ok(json!({ "absent": [], "removed": [] }));
+    }
+    let mut unconfirmed = Vec::new();
+    let mut removed = Vec::new();
     for record in snapshot(&io).await?.records() {
         let owner = &record.attempt.owner;
         if owner.account != identity
             || !record.enabled
             || record.material.is_none()
             || !current(&appliance(&io, &owner.device).await, owner.incarnation)
-            || lists(&inventory, &owner.device)
+            || inventory.find(&owner.device).is_some()
         {
             continue;
         }
-        missing.push(record.attempt.clone());
-    }
-    if !missing.is_empty() {
-        inventory = listed(&io, client.list_devices_afresh()).await?;
-        missing.retain(|attempt| !lists(&inventory, &attempt.owner.device));
-    }
-    // Once per check, whichever list it ended on.
-    query(&io, Query::Inventory(inventory)).await;
-    let mut unconfirmed = Vec::new();
-    let mut removed = Vec::new();
-    for attempt in missing {
-        let owner = &attempt.owner;
         if !absent.contains(&owner.device) {
             unconfirmed.push(owner.device.clone());
             continue;
         }
-        // The appliance may have changed while the account was read again.
-        if !current(&appliance(&io, &owner.device).await, owner.incarnation) {
-            continue;
-        }
+        let attempt = record.attempt.clone();
         commit(&io, |pairings| pairings.remove_confirmed(&attempt, true)).await?;
         removed.push(owner.device.clone());
     }
     Ok(json!({ "absent": unconfirmed, "removed": removed }))
 }
-fn lists(inventory: &[Value], device: &str) -> bool {
-    inventory.iter().any(|entry| entry["deviceId"] == device)
-}
-/// The account's appliances, as `list` reads them.
-async fn listed(
-    io: &Io,
-    list: Task<Result<Vec<Value>, api::Error>>,
-) -> Result<Vec<Value>, Failure> {
-    inline(io, list)
+/// The account's appliances, published as [`Output::Inventory`].
+async fn listed(io: &Io, client: &Client) -> Result<api::Inventory, Failure> {
+    let inventory = inline(io, client.inventory())
         .await?
-        .map_err(|error| Failure::remote(&error))
+        .map_err(|error| Failure::remote(&error))?;
+    query(io, Query::Inventory(inventory.devices.clone())).await;
+    Ok(inventory)
 }
 /// [`Command::Inventory`].
 pub(super) async fn inventory(io: Io, client: Client) -> Result<Value, Failure> {
-    let devices = listed(&io, client.list_devices()).await?;
-    query(&io, Query::Inventory(devices.clone())).await;
-    Ok(json!({ "devices": devices }))
+    Ok(json!({ "devices": listed(&io, &client).await?.devices }))
 }
 
 impl Bridge {
