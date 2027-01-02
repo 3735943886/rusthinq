@@ -88,3 +88,25 @@ fn imports_cannot_read_files_and_input_is_bounded() {
         Some(Error::Execution(_))
     ));
 }
+// Nested maps count toward the limit, literal constants included (since Rhai 1.28).
+#[test]
+fn map_limit_admits_a_large_field_table_and_still_bounds_growth() {
+    let table = |fields: usize| {
+        let fields: Vec<_> = (0..fields)
+            .map(|n| format!("f{n}: #{{ tag: {n}, def: #{{ type: \"number\", rw: true }} }}"))
+            .collect();
+        format!(
+            "fn fields() {{ #{{ {} }} }} fn input(v) {{ send(fields().len().to_string()); }}",
+            fields.join(", ")
+        )
+    };
+    // 5 entries a field: 300 in all.
+    let result = Host::new(compiled(&table(60))).invoke(1, "input", "x");
+    assert_eq!(result.error, None);
+    assert_eq!(result.outputs, vec![Output::Send("60".into())]);
+    // 1,250 in all.
+    let result = Host::new(compiled(&table(250))).invoke(1, "input", "x");
+    assert!(
+        matches!(result.error, Some(Error::Execution(message)) if message.contains("object map too large"))
+    );
+}

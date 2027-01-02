@@ -405,7 +405,8 @@ impl Compiled {
             // Rhai bounds a Blob as an array: a frame admitted as text must also fit as bytes
             // (a split AC's ThinQ1 status is a ~2 KB JSON document).
             .set_max_array_size(limits.string_bytes.max(1024))
-            .set_max_map_size(256)
+            // Nested maps count too: a driver's field table can hold several hundred entries.
+            .set_max_map_size(1024)
             .set_max_call_levels(32);
         engine.on_print(|_| {});
         engine.on_debug(|_, _, _| {});
