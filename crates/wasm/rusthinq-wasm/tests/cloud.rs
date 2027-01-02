@@ -107,7 +107,10 @@ fn a_host_signs_in_and_lists_devices_by_answering_effects() {
     assert_eq!(next["next_ms"], 300_000);
 
     // A flow's log lines come back with its step, for the host to write.
-    let mut replies = vec![reply(400, json!({ "resultCode": "0101" }))];
+    let mut replies = vec![
+        ok(json!({ "item": [{ "homeId": "home", "currentHomeYn": "Y" }] })),
+        reply(400, json!({ "resultCode": "0101" })),
+    ];
     let mut logs = Vec::new();
     let (done, _) = run_logged(
         &mut engine,

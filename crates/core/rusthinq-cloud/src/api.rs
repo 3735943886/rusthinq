@@ -406,13 +406,77 @@ pub struct Client {
     account: Option<Account>,
     // Routing metadata is separate from authentication headers: URL construction
     // must never receive the account's credential-bearing state.
+    /// The current home as of sign-in, for status only: requests read the homes afresh.
     household_id: Option<String>,
-    /// Every home of the account, the current one first. An account can keep its appliances
-    /// in several homes; the ThinQ app's current home is only the one it shows.
-    households: Vec<String>,
 }
 /// At most this many homes are read for one account.
 pub const MAX_HOMES: usize = 64;
+/// The account's homes as LG lists them now. An account can keep its appliances in several;
+/// the ThinQ app's current home is only the one it shows.
+struct Homes {
+    /// The current home first, each once.
+    ids: Vec<String>,
+    /// How many homes cannot be read: those with an unusable ID and those past [`MAX_HOMES`].
+    left_out: usize,
+}
+impl Homes {
+    /// The list needs a usable current home; any other home it cannot use is left out.
+    fn parse(raw: &Value) -> Result<Self, Error> {
+        let items = raw["item"].as_array().ok_or(Error::InvalidResponse)?;
+        let usable = |home: &Value| {
+            home["homeId"]
+                .as_str()
+                .filter(|id| home_id(id))
+                .map(str::to_owned)
+        };
+        let current = items
+            .iter()
+            .find(|home| home["currentHomeYn"] == "Y")
+            .and_then(usable)
+            .ok_or(Error::InvalidResponse)?;
+        let mut homes = Self {
+            ids: vec![current],
+            left_out: 0,
+        };
+        for item in items {
+            match usable(item) {
+                Some(id) if homes.ids.contains(&id) => {}
+                Some(id) if homes.ids.len() < MAX_HOMES => homes.ids.push(id),
+                _ => homes.left_out += 1,
+            }
+        }
+        Ok(homes)
+    }
+    async fn read(io: &Io, url: Url, headers: Headers) -> Result<Self, Error> {
+        Self::parse(&api(io, "list_homes", url, Method::Get, headers, None).await?)
+    }
+    fn current(&self) -> &str {
+        &self.ids[0]
+    }
+}
+/// The appliances of every home of the account.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Inventory {
+    /// As LG lists them, each once and with the `homeId` it is listed under, the current
+    /// home's first.
+    pub devices: Vec<Value>,
+    /// Every home was read: an appliance not in `devices` is not in the account.
+    pub complete: bool,
+    current_home: String,
+}
+impl Inventory {
+    pub fn find(&self, device: &str) -> Option<&Value> {
+        self.devices
+            .iter()
+            .find(|entry| entry["deviceId"] == device)
+    }
+    /// The home `device` is registered in, else the current home: where it is added.
+    fn home_of(&self, device: &str) -> &str {
+        self.find(device)
+            .and_then(|entry| entry["homeId"].as_str())
+            .unwrap_or(&self.current_home)
+    }
+}
 /// A request whose answer is LG's JSON. LG reports some typed refusals, such as `0101`, with
 /// HTTP 400.
 async fn api_request(io: &Io, request: Request) -> Result<Value, Error> {
@@ -519,7 +583,6 @@ impl Client {
             gateway: None,
             account: None,
             household_id: None,
-            households: Vec::new(),
         })
     }
     /// Test seam: an LG-compatible gateway.
@@ -537,11 +600,6 @@ impl Client {
     #[doc(hidden)]
     pub fn household(&self) -> Option<&str> {
         self.household_id.as_deref()
-    }
-    /// Every home read at sign-in, the current one first.
-    #[doc(hidden)]
-    pub fn households(&self) -> &[String] {
-        &self.households
     }
     #[doc(hidden)]
     pub fn account_header(&self, name: &str) -> Option<&str> {
@@ -569,7 +627,6 @@ impl Client {
     pub fn logout(&mut self) {
         self.account = None;
         self.household_id = None;
-        self.households.clear();
     }
     async fn gateway(&mut self, io: &Io) -> Result<Gateway, Error> {
         if let Some(gateway) = &self.gateway {
@@ -794,76 +851,51 @@ impl Client {
             None,
         )
         .await?;
-        let homes = api(
-            io,
-            "list_homes",
-            append(&gateway.api, "service/homes")?,
-            Method::Get,
-            headers.clone(),
-            None,
-        )
-        .await?;
-        let items = homes["item"].as_array().ok_or(Error::InvalidResponse)?;
-        let home = items
-            .iter()
-            .find(|home| home["currentHomeYn"] == "Y")
-            .and_then(|home| home["homeId"].as_str())
-            .ok_or(Error::InvalidResponse)?;
-        if !home_id(home) {
-            return Err(Error::InvalidResponse);
-        }
-        // The current home routes additions; the others are read too, so an appliance kept in
-        // another home is still found. A malformed other home is left out rather than failing
-        // the sign-in.
-        let mut households = vec![home.to_owned()];
-        for other in items.iter().filter_map(|home| home["homeId"].as_str()) {
-            if households.len() >= MAX_HOMES {
-                break;
-            }
-            if home_id(other) && !households.iter().any(|known| known == other) {
-                households.push(other.to_owned());
-            }
-        }
+        let url = append(&gateway.api, "service/homes")?;
+        let homes = Homes::read(io, url, headers.clone()).await?;
         let (now, _) = io.now().await?;
         if now >= expires {
             return Err(Error::InvalidResponse);
         }
         self.account = Some(Account { headers, expires });
-        self.household_id = Some(home.into());
-        self.households = households;
+        self.household_id = Some(homes.current().to_owned());
         Ok(())
     }
-    async fn home_url(&self, io: &Io, household_id: &str) -> Result<Url, Error> {
+    async fn homes_url(&self, io: &Io) -> Result<Url, Error> {
         let (now, _) = io.now().await?;
         if !self.authenticated(now) {
             return Err(Error::NotAuthenticated);
         }
-        let mut url = append(
+        append(
             &self.gateway.as_ref().ok_or(Error::NotAuthenticated)?.api,
             "service/homes",
-        )?;
+        )
+    }
+    async fn home_url(&self, io: &Io, home: &str) -> Result<Url, Error> {
+        let mut url = self.homes_url(io).await?;
         url.path_segments_mut()
             .map_err(|_| Error::InvalidInput)?
-            .push(household_id);
+            .push(home);
         Ok(url)
     }
-    fn current_home(&self) -> Result<&str, Error> {
-        self.household_id.as_deref().ok_or(Error::NotAuthenticated)
+    async fn homes(&self, io: &Io) -> Result<Homes, Error> {
+        let homes = Homes::read(io, self.homes_url(io).await?, self.account_headers()?).await?;
+        if homes.left_out > 0 {
+            let message = "LG homes left out; their appliances are not listed";
+            let fields = json!({ "homes": homes.left_out });
+            io.log(Level::Warn, None, message, fields).await;
+        }
+        Ok(homes)
     }
     /// The home `device` is registered in, else the current home. With one home there is
     /// nothing to look up.
     async fn device_home(&self, io: &Io, device: &str) -> Result<String, Error> {
-        let current = self.current_home()?.to_owned();
-        if self.households.len() <= 1 {
-            return Ok(current);
+        let homes = self.homes(io).await?;
+        if homes.ids.len() == 1 {
+            return Ok(homes.current().to_owned());
         }
-        let devices = self.devices(io).await?;
-        Ok(devices
-            .iter()
-            .find(|entry| entry["deviceId"] == device)
-            .and_then(|entry| entry["homeId"].as_str())
-            .filter(|home| self.households.iter().any(|known| known == home))
-            .map_or(current, str::to_owned))
+        let inventory = self.read_inventory(io, homes).await?;
+        Ok(inventory.home_of(device).to_owned())
     }
     fn account_headers(&self) -> Result<Headers, Error> {
         Ok(self
@@ -873,18 +905,18 @@ impl Client {
             .headers
             .clone())
     }
-    /// The appliances of every home, the current home's first. With several homes each entry
-    /// carries the `homeId` it was listed under, and an appliance listed twice is kept once.
-    async fn devices(&self, io: &Io) -> Result<Vec<Value>, Error> {
-        let current = self.current_home()?;
-        let homes: Vec<&str> = if self.households.is_empty() {
-            vec![current]
-        } else {
-            self.households.iter().map(String::as_str).collect()
+    async fn account_inventory(&self, io: &Io) -> Result<Inventory, Error> {
+        let homes = self.homes(io).await?;
+        self.read_inventory(io, homes).await
+    }
+    /// A home that fails to list fails the whole inventory.
+    async fn read_inventory(&self, io: &Io, homes: Homes) -> Result<Inventory, Error> {
+        let mut inventory = Inventory {
+            devices: Vec::new(),
+            complete: homes.left_out == 0,
+            current_home: homes.current().to_owned(),
         };
-        let tag = homes.len() > 1;
-        let mut all: Vec<Value> = Vec::new();
-        for home in homes {
+        for home in &homes.ids {
             let raw = api(
                 io,
                 "list_devices",
@@ -894,32 +926,31 @@ impl Client {
                 None,
             )
             .await?;
-            let devices = raw["devices"]
-                .as_array()
-                .filter(|devices| devices.len() <= 4096)
-                .ok_or(Error::InvalidResponse)?;
-            for device in devices {
-                if tag
-                    && all
-                        .iter()
-                        .any(|known| known["deviceId"] == device["deviceId"])
-                {
+            for device in raw["devices"].as_array().ok_or(Error::InvalidResponse)? {
+                let id = device["deviceId"].as_str();
+                if id.is_some_and(|id| inventory.find(id).is_some()) {
                     continue;
                 }
+                if inventory.devices.len() >= 4096 {
+                    return Err(Error::InvalidResponse);
+                }
                 let mut device = device.clone();
-                if tag && let Some(entry) = device.as_object_mut() {
+                if let Some(entry) = device.as_object_mut() {
                     entry.insert("homeId".into(), json!(home));
                 }
-                all.push(device);
-            }
-            if all.len() > 4096 {
-                return Err(Error::InvalidResponse);
+                inventory.devices.push(device);
             }
         }
-        Ok(all)
+        Ok(inventory)
     }
+    /// The account's appliances, in the homes it has now.
+    pub fn inventory(&self) -> Task<Result<Inventory, Error>> {
+        self.read(|client, io| async move { client.account_inventory(&io).await })
+    }
+    /// The [`Inventory::devices`] alone.
     pub fn list_devices(&self) -> Task<Result<Vec<Value>, Error>> {
-        self.read(|client, io| async move { client.devices(&io).await })
+        self.inventory()
+            .map(|inventory| inventory.map(|inventory| inventory.devices))
     }
     /// Success requires a confirmed remote acknowledgement; never best-effort.
     pub fn remove_device(&self, device: String) -> Task<Result<(), Error>> {
@@ -1092,24 +1123,18 @@ impl Client {
         route: Url,
     ) -> Task<Result<PreparedPairing, Error>> {
         self.read(move |client, io| async move {
-            let devices = client.devices(&io).await;
-            let devices = PairLog::new(&device)
-                .check(&io, "list_devices", false, devices)
+            let account = client.account_inventory(&io).await;
+            let account = PairLog::new(&device)
+                .check(&io, "list_devices", false, account)
                 .await?;
-            let registered = devices.iter().find(|entry| entry["deviceId"] == device.id);
+            let registered = account.find(&device.id);
             let alias = registered
                 .and_then(|entry| entry["alias"].as_str())
                 .unwrap_or(&device.alias)
                 .to_owned();
             let listed = registered.is_some();
-            let home = registered
-                .and_then(|entry| entry["homeId"].as_str())
-                .filter(|home| client.households.iter().any(|known| known == home))
-                .map_or_else(
-                    || client.current_home().map(str::to_owned),
-                    |home| Ok(home.to_owned()),
-                )?;
-            let inventory = inventory_summary(&devices);
+            let home = account.home_of(&device.id).to_owned();
+            let inventory = inventory_summary(&account.devices);
             let log = PairLog::new(&device).with_account(listed, &inventory);
             let step = match device.platform.as_str() {
                 "thinq2" => {

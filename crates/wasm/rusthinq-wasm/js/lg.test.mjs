@@ -7,7 +7,7 @@ import net from 'node:net';
 import { test } from 'node:test';
 import { open, publish, waitFor } from './appliance.test-util.mjs';
 import { Authority } from './authority.mjs';
-import { FakeLg, api, fakeRequest, ok, pairings, provision, signIn } from './lg.test-util.mjs';
+import { FakeLg, api, fakeRequest, homes, ok, pairings, provision, signIn } from './lg.test-util.mjs';
 import { answer } from './cloud.mjs';
 import { RuntimeHost } from './runtime.mjs';
 import { RusthinqWasm } from './rusthinq-wasm.mjs';
@@ -21,7 +21,7 @@ test('a paired appliance is bridged to LG both ways and unpaired through the acc
   const mqttPort = await lg.listen();
   const engine = await RusthinqWasm.load(module);
   engine.sources({ drivers: {}, modules: {} });
-  const replies = [...signIn(), ok({ devices: [{ deviceId: 'd' }] })];
+  const replies = [...signIn(), homes(), ok({ devices: [{ deviceId: 'd' }] })];
   const sent = [];
   // Real keys: the bridge connects only with material valid now.
   const authority = await Authority.generate(engine, 'ca.example');
@@ -82,7 +82,7 @@ test('a paired appliance is bridged to LG both ways and unpaired through the acc
   assert.equal(report.topic, 'clip/pub');
 
   // Unpairing removes the device from the LG account and ends the cloud session.
-  replies.push(ok(null));
+  replies.push(homes(), ok(null));
   await host.lg('unpair', { device: 'd' });
   assert.equal(sent.at(-1).url, `${api}service/homes/home/devices/delete`);
   assert.equal(saved.writes, 2);

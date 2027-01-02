@@ -7,12 +7,14 @@ import { Appliance, connect, open, publish, subscribe } from './appliance.test-u
 
 export const api = 'https://api.example/';
 export const ok = (result) => [200, { resultCode: '0000', result }];
+/** LG's home list with the one home `home`; every account operation reads it first. */
+export const homes = () => ok({ item: [{ homeId: 'home', currentHomeYn: 'Y' }] });
 export const signIn = () => [
   ok({ uris: { empFrontBaseUri2: api, empOauthBaseUri: api }, thinq2Uri: api }),
   [200, { access_token: 'access', expires_in: 600 }],
   [200, { status: 1, account: { userNo: 'user' } }],
   ok(null),
-  ok({ item: [{ homeId: 'home', currentHomeYn: 'Y' }] }),
+  homes(),
 ];
 /** `https.request` answering from `replies`, recording what was sent. */
 export function fakeRequest(replies, sent) {
@@ -151,7 +153,7 @@ export function lgRequest(devices, trace) {
     if (path.endsWith('/oauth2/token')) return [200, { access_token: 'access', expires_in: 3600 }];
     if (path.endsWith('/users/profile')) return [200, { status: 1, account: { userNo: 'user' } }];
     if (path.endsWith('/service/users/client')) return ok(null);
-    if (path.endsWith('/service/homes')) return ok({ item: [{ homeId: 'home', currentHomeYn: 'Y' }] });
+    if (path.endsWith('/service/homes')) return homes();
     if (path.endsWith('/service/homes/home')) return ok({ devices: devices.map((deviceId) => ({ deviceId })) });
     if (path.endsWith('/devices/delete')) {
       const device = JSON.parse(body).item[0].deviceId;

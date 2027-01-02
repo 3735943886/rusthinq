@@ -547,8 +547,11 @@ mod tests {
                 json!({"status":1,"account":{"userNo":"user"}}).to_string(),
             ),
             ok(Value::Null),
-            ok(json!({"item":[{"homeId":"h/a","currentHomeYn":"Y"}]})),
+            homes(),
         ]
+    }
+    fn homes() -> (u16, String) {
+        ok(json!({"item":[{"homeId":"h/a","currentHomeYn":"Y"}]}))
     }
     #[tokio::test]
     async fn observer_certificate_uses_isolated_identity_and_never_sends_private_key() {
@@ -604,16 +607,21 @@ mod tests {
     #[tokio::test]
     async fn account_registration_listing_and_confirmed_removal() {
         let mut replies = auth_replies();
-        replies.push(ok(json!({"devices":[{"deviceId":"d"}]})));
-        replies.push((200, json!({"resultCode":"0125","result":null}).to_string()));
-        replies.push((
-            200,
-            json!({"resultCode":"9999","result":"private-secret"}).to_string(),
-        ));
-        replies.push(ok(Value::Null));
-        replies.push((400, json!({"resultCode":"0101"}).to_string()));
-        replies.push((405, String::new()));
-        replies.push((400, "not json".into()));
+        // Each operation reads the homes first.
+        for reply in [
+            ok(json!({"devices":[{"deviceId":"d"}]})),
+            (200, json!({"resultCode":"0125","result":null}).to_string()),
+            (
+                200,
+                json!({"resultCode":"9999","result":"private-secret"}).to_string(),
+            ),
+            ok(Value::Null),
+            (400, json!({"resultCode":"0101"}).to_string()),
+            (405, String::new()),
+            (400, "not json".into()),
+        ] {
+            replies.extend([homes(), reply]);
+        }
         let (mut client, task) = mock(replies).await;
         assert_eq!(
             client.list_devices().await.unwrap_err(),
@@ -656,7 +664,7 @@ mod tests {
             Error::NotAuthenticated
         );
         let requests = task.await.unwrap();
-        assert_eq!(requests.len(), 11);
+        assert_eq!(requests.len(), 18);
         for request in &requests {
             let destination = request.lines().next().unwrap();
             assert!(!destination.contains("private-access"));
@@ -666,11 +674,11 @@ mod tests {
         assert!(requests[0].contains("refresh_token=refresh%26secret"));
         assert!(requests[1].contains("authorization: Bearer private-access"));
         assert!(requests[2].contains("x-device-type: 601"));
-        assert!(requests[4].starts_with("GET /service/homes/h%2Fa "));
-        assert!(requests[5].contains("\"initDevice\":false"));
-        assert!(requests[6].starts_with("POST /service/homes/h%2Fa/devices/delete "));
+        assert!(requests[5].starts_with("GET /service/homes/h%2Fa "));
+        assert!(requests[7].contains("\"initDevice\":false"));
+        assert!(requests[9].starts_with("POST /service/homes/h%2Fa/devices/delete "));
         let body: Value =
-            serde_json::from_str(requests[6].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            serde_json::from_str(requests[9].split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(body, json!({"homeId":"h/a","item":[{"deviceId":"d/a"}]}));
     }
     #[test]
@@ -705,8 +713,11 @@ mod tests {
         let refused = || (400, json!({"resultCode":"0005","result":""}).to_string());
         let mut replies = auth_replies();
         replies.extend([
+            homes(),
             refused(),
+            homes(),
             refused(),
+            homes(),
             (200, json!({"resultCode":"9999"}).to_string()),
         ]);
         let (mut client, task) = mock(replies).await;
@@ -756,11 +767,12 @@ mod tests {
             Error::Api("9999".into())
         );
         let requests = task.await.unwrap();
-        assert!(requests[4].contains("\"initDevice\":false"));
+        assert!(requests[5].contains("\"initDevice\":false"));
     }
     #[tokio::test]
     async fn thinq1_pairing_keeps_existing_alias_and_registration() {
         let mut replies = auth_replies();
+        replies.push(homes());
         replies.push(ok(json!({"devices":[{"deviceId":"d","alias":"Kitchen"}]})));
         replies.push(ok(Value::Null));
         let (mut client, task) = mock(replies).await;
@@ -791,8 +803,8 @@ mod tests {
             _ => panic!("wrong platform"),
         }
         let requests = task.await.unwrap();
-        assert_eq!(requests.len(), 6);
-        assert!(requests[5].contains("\"aliasPrefix\":\"Kitchen\""));
+        assert_eq!(requests.len(), 7);
+        assert!(requests[6].contains("\"aliasPrefix\":\"Kitchen\""));
         assert!(!requests.iter().any(|request| request.starts_with("DELETE")));
     }
     #[tokio::test]

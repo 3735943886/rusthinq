@@ -328,6 +328,10 @@ pub(super) async fn reconcile(
         .ok_or_else(Failure::stale)?
         .to_owned();
     let inventory = listed(&io, &client).await?;
+    // An appliance can be in a home that could not be read: nothing shows it left.
+    if !inventory.complete {
+        return Ok(json!({ "absent": [], "removed": [] }));
+    }
     let mut unconfirmed = Vec::new();
     let mut removed = Vec::new();
     for record in snapshot(&io).await?.records() {
@@ -336,9 +340,7 @@ pub(super) async fn reconcile(
             || !record.enabled
             || record.material.is_none()
             || !current(&appliance(&io, &owner.device).await, owner.incarnation)
-            || inventory
-                .iter()
-                .any(|device| device["deviceId"] == owner.device.as_str())
+            || inventory.find(&owner.device).is_some()
         {
             continue;
         }
@@ -353,16 +355,16 @@ pub(super) async fn reconcile(
     Ok(json!({ "absent": unconfirmed, "removed": removed }))
 }
 /// The account's appliances, published as [`Output::Inventory`].
-async fn listed(io: &Io, client: &Client) -> Result<Vec<Value>, Failure> {
-    let devices = inline(io, client.list_devices())
+async fn listed(io: &Io, client: &Client) -> Result<api::Inventory, Failure> {
+    let inventory = inline(io, client.inventory())
         .await?
         .map_err(|error| Failure::remote(&error))?;
-    query(io, Query::Inventory(devices.clone())).await;
-    Ok(devices)
+    query(io, Query::Inventory(inventory.devices.clone())).await;
+    Ok(inventory)
 }
 /// [`Command::Inventory`].
 pub(super) async fn inventory(io: Io, client: Client) -> Result<Value, Failure> {
-    Ok(json!({ "devices": listed(&io, &client).await? }))
+    Ok(json!({ "devices": listed(&io, &client).await?.devices }))
 }
 
 impl Bridge {

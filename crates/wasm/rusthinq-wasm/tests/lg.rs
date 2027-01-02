@@ -142,7 +142,10 @@ fn the_bridge_signs_in_from_stored_credentials_and_unpairs_through_the_host() {
     );
     assert!(unknown.contains("unknown_device"), "{unknown}");
 
-    host.replies.push(ok(Value::Null));
+    host.replies.extend([
+        ok(json!({ "item": [{ "homeId": "home", "currentHomeYn": "Y" }] })),
+        ok(Value::Null),
+    ]);
     let response = call(
         &mut engine,
         json!({ "op": "lg_command", "request": 2, "command": "unpair", "device": "d", "incarnation": 1 }),

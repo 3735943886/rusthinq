@@ -101,12 +101,16 @@ fn client() -> Client {
     });
     client
 }
+/// LG's home list with the one home `home`.
+fn homes() -> (u16, Value) {
+    ok(json!({"item":[{"homeId":"home","currentHomeYn":"Y"}]}))
+}
 fn signed_in(host: &mut Host) -> Client {
     host.replies.extend([
         (200, json!({"access_token":"access","expires_in":600})),
         (200, json!({"status":1,"account":{"userNo":"user"}})),
         ok(Value::Null),
-        ok(json!({"item":[{"homeId":"home","currentHomeYn":"Y"}]})),
+        homes(),
     ]);
     let (client, result) = host.run(client().authenticate("refresh".into()));
     result.unwrap();
@@ -153,6 +157,7 @@ fn reads_are_retried_and_mutations_are_not() {
     let mut host = Host::default();
     let client = signed_in(&mut host);
     host.replies.extend([
+        homes(),
         (502, json!({})),
         (503, json!({})),
         ok(json!({"devices":[]})),
@@ -162,13 +167,14 @@ fn reads_are_retried_and_mutations_are_not() {
         host.slept,
         [Duration::from_millis(100), Duration::from_millis(200)]
     );
-    host.replies.push_back((502, json!({})));
+    host.replies.extend([homes(), (502, json!({}))]);
     assert_eq!(
         host.run(client.remove_device("d".into())),
         Err(Error::Http(502))
     );
     assert!(host.logs.is_empty());
-    host.replies.push_back((400, json!({"resultCode":"0101"})));
+    host.replies
+        .extend([homes(), (400, json!({"resultCode":"0101"}))]);
     assert_eq!(host.run(client.remove_device("d".into())), Ok(()));
     // The core's lines reach the host, which writes them; nothing logs behind its back.
     assert_eq!(
@@ -189,6 +195,7 @@ fn thinq2_pairing_encrypts_the_otp_envelopes_and_keeps_the_new_key() {
     let mut host = Host::default();
     let client = signed_in(&mut host);
     host.replies.extend([
+        homes(),
         ok(json!({"devices":[{"deviceId":"d","alias":"Kitchen"}]})),
         ok(json!({"otp":"otp","publicKey":"KEY"})),
         ok(json!({"apiServer":"https://iot.example","mqttServer":"ssl://mqtt.example:8883"})),
@@ -347,21 +354,12 @@ fn key_and_certificate_limits_need_no_parsing() {
 }
 
 /// An account whose appliances are split between two homes: `home` is current, `away` is not.
-fn signed_in_two_homes(host: &mut Host) -> Client {
-    host.replies.extend([
-        (200, json!({"access_token":"access","expires_in":600})),
-        (200, json!({"status":1,"account":{"userNo":"user"}})),
-        ok(Value::Null),
-        ok(json!({"item":[
-            {"homeId":"away","currentHomeYn":"N"},
-            {"homeId":"..","currentHomeYn":"N"},
-            {"homeId":"home","currentHomeYn":"Y"},
-            {"homeId":"away","currentHomeYn":"N"}
-        ]})),
-    ]);
-    let (client, result) = host.run(client().authenticate("refresh".into()));
-    result.unwrap();
-    client
+fn two_homes() -> (u16, Value) {
+    ok(json!({"item":[
+        {"homeId":"away","currentHomeYn":"N"},
+        {"homeId":"home","currentHomeYn":"Y"},
+        {"homeId":"away","currentHomeYn":"N"}
+    ]}))
 }
 fn paths(host: &Host) -> Vec<(&'static str, String)> {
     host.sent
@@ -371,46 +369,23 @@ fn paths(host: &Host) -> Vec<(&'static str, String)> {
 }
 
 #[test]
-fn sign_in_keeps_every_home_with_the_current_one_first() {
+fn every_home_the_account_has_now_is_listed_the_current_one_first() {
     let mut host = Host::default();
-    let client = signed_in_two_homes(&mut host);
-    assert_eq!(client.household(), Some("home"));
-    // A malformed or repeated home is left out; it does not fail the sign-in.
-    assert_eq!(client.households(), ["home", "away"]);
-}
-
-#[test]
-fn one_home_lists_as_before() {
-    let mut host = Host::default();
+    // `away` was made after sign-in.
     let client = signed_in(&mut host);
-    assert_eq!(client.households(), ["home"]);
-    host.sent.clear();
-    host.replies
-        .push_back(ok(json!({"devices":[{"deviceId":"d","alias":"Kitchen"}]})));
-    let devices = host.run(client.list_devices()).unwrap();
-    // No home tag and one request, exactly as with a single household.
-    assert_eq!(devices, [json!({"deviceId":"d","alias":"Kitchen"})]);
-    assert_eq!(
-        paths(&host),
-        [("list_devices", "/service/homes/home".to_owned())]
-    );
-}
-
-#[test]
-fn appliances_of_every_home_are_listed_and_tagged() {
-    let mut host = Host::default();
-    let client = signed_in_two_homes(&mut host);
     host.sent.clear();
     host.replies.extend([
+        two_homes(),
         ok(json!({"devices":[{"deviceId":"tower","alias":"WashTower"}]})),
         ok(json!({"devices":[
             {"deviceId":"combo","alias":"Washer-dryer"},
             {"deviceId":"tower","alias":"WashTower"}
         ]})),
     ]);
-    let devices = host.run(client.list_devices()).unwrap();
+    let inventory = host.run(client.inventory()).unwrap();
+    assert!(inventory.complete);
     assert_eq!(
-        devices,
+        inventory.devices,
         [
             json!({"deviceId":"tower","alias":"WashTower","homeId":"home"}),
             json!({"deviceId":"combo","alias":"Washer-dryer","homeId":"away"}),
@@ -419,18 +394,51 @@ fn appliances_of_every_home_are_listed_and_tagged() {
     assert_eq!(
         paths(&host),
         [
+            ("list_homes", "/service/homes".to_owned()),
             ("list_devices", "/service/homes/home".to_owned()),
             ("list_devices", "/service/homes/away".to_owned()),
         ]
     );
+    assert!(host.logs.is_empty());
+}
+
+#[test]
+fn an_unreadable_home_is_left_out_reported_and_makes_the_inventory_incomplete() {
+    let current = json!({"homeId":"home","currentHomeYn":"Y"});
+    let mut many = vec![current.clone()];
+    many.extend((0..api::MAX_HOMES + 1).map(|n| json!({"homeId":format!("h{n}")})));
+    for (items, read, left_out) in [
+        (vec![current.clone(), json!({"homeId":".."})], 1, 1),
+        (vec![current, json!({})], 1, 1),
+        (many, api::MAX_HOMES, 2),
+    ] {
+        let mut host = Host::default();
+        let client = signed_in(&mut host);
+        host.sent.clear();
+        host.replies.push_back(ok(json!({ "item": items })));
+        host.replies
+            .extend((0..read).map(|n| ok(json!({"devices":[{"deviceId":format!("d{n}")}]}))));
+        let inventory = host.run(client.inventory()).unwrap();
+        assert!(!inventory.complete);
+        assert_eq!(inventory.devices.len(), read);
+        assert_eq!(host.sent.len(), 1 + read);
+        let [log] = &host.logs[..] else {
+            panic!("{:?}", host.logs)
+        };
+        assert_eq!(
+            (log.level, &log.fields),
+            (Level::Warn, &json!({ "homes": left_out }))
+        );
+    }
 }
 
 #[test]
 fn a_home_that_fails_to_list_fails_the_whole_inventory() {
     // A partial inventory would read as appliances having left the account.
     let mut host = Host::default();
-    let client = signed_in_two_homes(&mut host);
+    let client = signed_in(&mut host);
     host.replies.extend([
+        two_homes(),
         ok(json!({"devices":[{"deviceId":"tower"}]})),
         (400, json!({"resultCode":"0001"})),
     ]);
@@ -440,9 +448,10 @@ fn a_home_that_fails_to_list_fails_the_whole_inventory() {
 #[test]
 fn removal_goes_to_the_home_the_appliance_is_in() {
     let mut host = Host::default();
-    let client = signed_in_two_homes(&mut host);
+    let client = signed_in(&mut host);
     host.sent.clear();
     host.replies.extend([
+        two_homes(),
         ok(json!({"devices":[]})),
         ok(json!({"devices":[{"deviceId":"combo"}]})),
         ok(Value::Null),
@@ -458,9 +467,10 @@ fn removal_goes_to_the_home_the_appliance_is_in() {
 #[test]
 fn an_unknown_appliance_is_added_to_the_current_home() {
     let mut host = Host::default();
-    let client = signed_in_two_homes(&mut host);
+    let client = signed_in(&mut host);
     host.sent.clear();
     host.replies.extend([
+        two_homes(),
         ok(json!({"devices":[]})),
         ok(json!({"devices":[]})),
         ok(Value::Null),
@@ -484,9 +494,10 @@ fn an_unknown_appliance_is_added_to_the_current_home() {
 #[test]
 fn pairing_registers_an_appliance_in_the_home_it_is_listed_in() {
     let mut host = Host::default();
-    let client = signed_in_two_homes(&mut host);
+    let client = signed_in(&mut host);
     host.sent.clear();
     host.replies.extend([
+        two_homes(),
         ok(json!({"devices":[{"deviceId":"tower","alias":"WashTower"}]})),
         ok(json!({"devices":[{"deviceId":"combo","alias":"Washer-dryer"}]})),
         ok(json!({"otp":"otp","publicKey":"KEY"})),
