@@ -345,3 +345,178 @@ fn key_and_certificate_limits_need_no_parsing() {
         Err(Error::InvalidResponse)
     );
 }
+
+/// An account whose appliances are split between two homes: `home` is current, `away` is not.
+fn signed_in_two_homes(host: &mut Host) -> Client {
+    host.replies.extend([
+        (200, json!({"access_token":"access","expires_in":600})),
+        (200, json!({"status":1,"account":{"userNo":"user"}})),
+        ok(Value::Null),
+        ok(json!({"item":[
+            {"homeId":"away","currentHomeYn":"N"},
+            {"homeId":"..","currentHomeYn":"N"},
+            {"homeId":"home","currentHomeYn":"Y"},
+            {"homeId":"away","currentHomeYn":"N"}
+        ]})),
+    ]);
+    let (client, result) = host.run(client().authenticate("refresh".into()));
+    result.unwrap();
+    client
+}
+fn paths(host: &Host) -> Vec<(&'static str, String)> {
+    host.sent
+        .iter()
+        .map(|r| (r.step, r.url.path().to_owned()))
+        .collect()
+}
+
+#[test]
+fn sign_in_keeps_every_home_with_the_current_one_first() {
+    let mut host = Host::default();
+    let client = signed_in_two_homes(&mut host);
+    assert_eq!(client.household(), Some("home"));
+    // A malformed or repeated home is left out; it does not fail the sign-in.
+    assert_eq!(client.households(), ["home", "away"]);
+}
+
+#[test]
+fn one_home_lists_as_before() {
+    let mut host = Host::default();
+    let client = signed_in(&mut host);
+    assert_eq!(client.households(), ["home"]);
+    host.sent.clear();
+    host.replies
+        .push_back(ok(json!({"devices":[{"deviceId":"d","alias":"Kitchen"}]})));
+    let devices = host.run(client.list_devices()).unwrap();
+    // No home tag and one request, exactly as with a single household.
+    assert_eq!(devices, [json!({"deviceId":"d","alias":"Kitchen"})]);
+    assert_eq!(
+        paths(&host),
+        [("list_devices", "/service/homes/home".to_owned())]
+    );
+}
+
+#[test]
+fn appliances_of_every_home_are_listed_and_tagged() {
+    let mut host = Host::default();
+    let client = signed_in_two_homes(&mut host);
+    host.sent.clear();
+    host.replies.extend([
+        ok(json!({"devices":[{"deviceId":"tower","alias":"WashTower"}]})),
+        ok(json!({"devices":[
+            {"deviceId":"combo","alias":"Washer-dryer"},
+            {"deviceId":"tower","alias":"WashTower"}
+        ]})),
+    ]);
+    let devices = host.run(client.list_devices()).unwrap();
+    assert_eq!(
+        devices,
+        [
+            json!({"deviceId":"tower","alias":"WashTower","homeId":"home"}),
+            json!({"deviceId":"combo","alias":"Washer-dryer","homeId":"away"}),
+        ]
+    );
+    assert_eq!(
+        paths(&host),
+        [
+            ("list_devices", "/service/homes/home".to_owned()),
+            ("list_devices", "/service/homes/away".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn a_home_that_fails_to_list_fails_the_whole_inventory() {
+    // A partial inventory would read as appliances having left the account.
+    let mut host = Host::default();
+    let client = signed_in_two_homes(&mut host);
+    host.replies.extend([
+        ok(json!({"devices":[{"deviceId":"tower"}]})),
+        (400, json!({"resultCode":"0001"})),
+    ]);
+    assert!(host.run(client.list_devices()).is_err());
+}
+
+#[test]
+fn removal_goes_to_the_home_the_appliance_is_in() {
+    let mut host = Host::default();
+    let client = signed_in_two_homes(&mut host);
+    host.sent.clear();
+    host.replies.extend([
+        ok(json!({"devices":[]})),
+        ok(json!({"devices":[{"deviceId":"combo"}]})),
+        ok(Value::Null),
+    ]);
+    assert_eq!(host.run(client.remove_device("combo".into())), Ok(()));
+    let remove = host.sent.last().unwrap();
+    assert_eq!(remove.step, "remove_device");
+    assert_eq!(remove.url.path(), "/service/homes/away/devices/delete");
+    let body: Value = serde_json::from_str(remove.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body, json!({"homeId":"away","item":[{"deviceId":"combo"}]}));
+}
+
+#[test]
+fn an_unknown_appliance_is_added_to_the_current_home() {
+    let mut host = Host::default();
+    let client = signed_in_two_homes(&mut host);
+    host.sent.clear();
+    host.replies.extend([
+        ok(json!({"devices":[]})),
+        ok(json!({"devices":[]})),
+        ok(Value::Null),
+    ]);
+    let device = rusthinq_cloud::api::NewDevice {
+        id: "new".into(),
+        alias: "New".into(),
+        model: "M".into(),
+        device_type: "201".into(),
+        platform: "thinq1".into(),
+        ciphertext: None,
+    };
+    host.run(client.add_device(device)).unwrap();
+    let add = host.sent.last().unwrap();
+    assert_eq!(
+        (add.step, add.url.path()),
+        ("add_device", "/service/homes/home/devices")
+    );
+}
+
+#[test]
+fn pairing_registers_an_appliance_in_the_home_it_is_listed_in() {
+    let mut host = Host::default();
+    let client = signed_in_two_homes(&mut host);
+    host.sent.clear();
+    host.replies.extend([
+        ok(json!({"devices":[{"deviceId":"tower","alias":"WashTower"}]})),
+        ok(json!({"devices":[{"deviceId":"combo","alias":"Washer-dryer"}]})),
+        ok(json!({"otp":"otp","publicKey":"KEY"})),
+        ok(json!({"apiServer":"https://iot.example","mqttServer":"ssl://mqtt.example:8883"})),
+        (200, json!({"certificatePem":PEM})),
+        ok(json!({"certificatePem":PEM,"publication":{"message":"clip/m","provisioning":"clip/p"},"subscription":{"message":"lime/d"}})),
+        ok(Value::Null),
+    ]);
+    let device = rusthinq_cloud::api::NewDevice {
+        id: "combo".into(),
+        alias: "New".into(),
+        model: "M".into(),
+        device_type: "201".into(),
+        platform: "thinq2".into(),
+        ciphertext: None,
+    };
+    let route = Url::parse("https://route.example").unwrap();
+    let prepared = host
+        .run(client.prepare_pairing(device.clone(), route))
+        .unwrap();
+    host.run(client.finish_pairing(device, prepared)).unwrap();
+    // The home found while preparing is used; the account is not listed again after the
+    // appliance's certificate has been replaced.
+    let steps: Vec<_> = host.sent.iter().map(|r| r.step).collect();
+    assert_eq!(steps.iter().filter(|s| **s == "list_devices").count(), 2);
+    let add = host.sent.last().unwrap();
+    assert_eq!(
+        (add.step, add.url.path()),
+        ("add_device", "/service/homes/away/devices")
+    );
+    let body: Value = serde_json::from_str(add.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["aliasPrefix"], "Washer-dryer");
+}
